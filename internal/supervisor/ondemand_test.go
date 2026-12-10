@@ -137,7 +137,7 @@ func TestBatteryStreamsGetNoRTSP(t *testing.T) {
 	cam := battery
 	cam.RTSP = []string{"sub", "main"}
 	s := New([]config.Camera{cam}, counting(new(int32), new(int32)))
-	s.AttachSinks(func(camera, st string) stream.FrameSink {
+	s.AttachSinks(func(camera, st string, _ bool) stream.FrameSink {
 		t.Fatalf("RTSP sink built for battery stream %s/%s", camera, st)
 		return nil
 	})
@@ -344,5 +344,35 @@ func TestBatteryCameraListingOnlySubKeepsMain(t *testing.T) {
 	}
 	if !slices.Equal(cam.Streams, []string{"sub"}) {
 		t.Fatalf("cameraStreams changed the camera's own list: %v", cam.Streams)
+	}
+}
+
+// A battery camera kept on with always_on serves the streams its rtsp list
+// names like a wired camera, and its hubs are not on demand, so the public
+// listener hands them out (#68). Its main stream feeds RTSP directly, not
+// the presence stream.
+func TestAlwaysOnBatteryStreamsGetRTSP(t *testing.T) {
+	cam := battery
+	cam.AlwaysOn = true
+	cam.Streams = []string{"main", "sub"}
+	cam.RTSP = []string{"main", "sub"}
+	s := New([]config.Camera{cam}, counting(new(int32), new(int32)))
+	got := map[string]bool{}
+	s.AttachSinks(func(camera, st string, onRTSP bool) stream.FrameSink {
+		got[st] = onRTSP
+		return nil
+	})
+	s.AttachPresence(func(camera string, _ *hub.Hub) stream.FrameSink {
+		t.Fatalf("presence stream built for always-on camera %s", camera)
+		return nil
+	})
+	if !got["main"] || !got["sub"] {
+		t.Fatalf("RTSP sinks %v, want main and sub served", got)
+	}
+	for _, st := range []string{"main", "sub"} {
+		h, ok := s.Hub("porch/" + st)
+		if !ok || h.OnDemand() {
+			t.Fatalf("porch/%s hub on demand; an always-on camera's streams are served publicly", st)
+		}
 	}
 }

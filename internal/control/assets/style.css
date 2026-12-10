@@ -402,6 +402,23 @@ details.help > p { font: 400 12.5px/1.6 var(--sans); color: var(--dim); margin: 
 
 .warning { color: var(--warn); font-size: 12.5px; margin: .25rem 0; }
 
+/* What's new: shown once after an update, until dismissed (whatsnew.go). */
+
+.whatsnew {
+  margin: 0 0 18px;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 13px;
+}
+.whatsnew-head { display: flex; align-items: center; gap: 12px; }
+.whatsnew-head h2 { flex: 1 1 auto; margin: 0; font-size: 14px; }
+.whatsnew ul { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.whatsnew li { display: flex; gap: 10px; min-width: 0; }
+.whatsnew li a { flex: 0 0 3.6em; }
+
 /* The flash a write leaves behind. */
 
 .flash {
@@ -1471,6 +1488,10 @@ button.danger-btn:hover { background: color-mix(in oklab, var(--bad) 14%, transp
   background: none; border: none; color: var(--text); padding: 8px 10px; border-radius: 6px; font: 500 13px/1 var(--sans);
 }
 .ptz-preset:hover { background: var(--raise); filter: none; }
+.ptz-preset-row { display: flex; align-items: center; gap: 2px; }
+.ptz-preset-row .ptz-preset { flex: 1 1 auto; min-width: 0; }
+.ptz-preset-del { background: none; border: none; color: var(--faint); padding: 6px 9px; border-radius: 6px; font: 500 15px/1 var(--sans); }
+.ptz-preset-del:hover, .ptz-preset-del:focus-visible { color: var(--text); background: var(--raise); filter: none; }
 .ptz-preset .mono { color: var(--faint); font-size: 11px; }
 .ptz-save { display: flex; gap: 6px; margin-top: 6px; }
 .ptz-save input { flex: 1 1 auto; min-width: 0; }
@@ -1738,6 +1759,7 @@ section > .live-url { width: 100%; grid-template-columns: 1fr auto; }
 .seg-radio input:checked + span { background: var(--text); color: var(--ink); font-weight: 600; }
 .clips-form .buttonrow { margin-top: 12px; }
 .kind-saved .kd, .rec-span.kind-saved { background: var(--ok); }
+.kind-talk .kd, .rec-span.kind-talk { background: var(--accent-hi); }
 
 /* Settings > Events */
 .events-form .field input { width: 100%; max-width: 28rem; }
@@ -1837,3 +1859,14 @@ polyline.rule-shape { fill: none; }
 /* The needs-a-password row on a phone: inputs shrink rather than push
    Connect past the screen edge. */
 .cam-auth input { min-width: 0; width: 100%; }
+
+/* HomeKit settings: the setup QR code beside the code to type. The code
+   is drawn black on white in both themes, which is what a phone scans. */
+.hk-add { display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-start; margin-bottom: 14px; }
+.hk-add > div { flex: 1 1 16rem; min-width: 0; }
+.hk-add p { margin: 0 0 8px; }
+.hk-qr { width: 168px; height: 168px; flex: none; border-radius: 6px; }
+.hk-code { font-size: 26px; letter-spacing: .08em; margin: 4px 0 10px; }
+.hint.bad { color: var(--bad); }
+.rec-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+.rec-confirm #rec-del-one, .rec-confirm #rec-del-all { color: var(--bad); }

@@ -106,6 +106,15 @@ type entry struct {
 	// alwaysOn keeps an on-demand stream awake around the clock: a battery
 	// camera on constant power (config always_on).
 	alwaysOn bool
+	// motionWake: the camera's sensor wakes are watched (motion_wake).
+	motionWake bool
+	// wakeOnRTSP counts readers of the camera's RTSP presence stream as
+	// viewers (config wake_on_rtsp). Only on main, the stream that feeds
+	// the presence stream.
+	wakeOnRTSP bool
+	// rtspReaders, when set, is how many RTSP readers the presence stream
+	// has now. See AttachRTSPReaders.
+	rtspReaders func() int
 	// privacyKick ends a privacy-mode wait early (PrivacyOff).
 	privacyKick chan struct{}
 	// motionUntil (Unix nanoseconds) keeps an on-demand stream awake with
@@ -144,12 +153,16 @@ type Supervisor struct {
 	// sinkFor is kept from AttachSinks, not merely applied once: Reload
 	// builds sinks for cameras added after Run, and this is its only way to
 	// reach the output that wants them.
-	sinkFor func(camera, stream string) stream.FrameSink
+	sinkFor func(camera, stream string, rtsp bool) stream.FrameSink
 
 	// presenceFor gives a battery camera's on-demand main stream its sink:
 	// the presence stream, which a recorder reads without waking the
 	// camera. See AttachPresence.
 	presenceFor func(camera string, h *hub.Hub) stream.FrameSink
+
+	// rtspReaders counts the readers of a camera's RTSP presence stream,
+	// for the cameras set to wake for them. See AttachRTSPReaders.
+	rtspReaders func(camera string) int
 
 	// stillDir keeps battery cameras' last pictures across restarts.
 	stillDir string
@@ -233,7 +246,7 @@ func New(cams []config.Camera, run Runner) *Supervisor {
 // main is always among them, listed or not: it is the stream the presence
 // stream and motion wakes hang off.
 func cameraStreams(cam config.Camera) (streams []string, onDemand bool) {
-	if cam.UID == "" {
+	if !cam.Sleeps() {
 		return cam.Streams, false
 	}
 	if len(cam.Streams) == 0 {
@@ -253,7 +266,7 @@ func cameraStreams(cam config.Camera) (streams []string, onDemand bool) {
 // reostream's page. The list is not refused, since a config written for
 // 0.2.8 (#38) would then stop reostream from starting.
 func warnBatteryRTSP(cam config.Camera) {
-	if cam.UID == "" {
+	if !cam.Sleeps() || cam.AlwaysOn {
 		return
 	}
 	for _, st := range cam.RTSP {
@@ -266,7 +279,9 @@ func warnBatteryRTSP(cam config.Camera) {
 func newEntry(cam config.Camera, st string) *entry {
 	_, onDemand := cameraStreams(cam)
 	h := hub.New(64)
-	h.SetOnDemand(onDemand)
+	// An always-on camera is awake whoever reads it, so its hubs are
+	// served like a wired camera's (#68).
+	h.SetOnDemand(onDemand && !cam.AlwaysOn)
 	return &entry{
 		privacyKick: make(chan struct{}, 1),
 		rtsp:        cam.RTSP,
@@ -280,14 +295,18 @@ func newEntry(cam config.Camera, st string) *entry {
 			NVRZoomPin:   cam.NVRZoomPin,
 			NVRTelephoto: cam.NVRTelephoto,
 			UID:          cam.UID,
+			Sleeps:       cam.Sleeps(),
 
-			HoldPicture: cam.HoldPicture,
-			Rotate:      cam.Rotate,
+			HoldPicture:   cam.HoldPicture,
+			Rotate:        cam.Rotate,
+			OneConnection: cam.OneConnection,
 		},
-		h:        h,
-		stat:     StreamStat{Camera: cam.Name, Stream: st, OnDemand: onDemand},
-		onDemand: onDemand,
-		alwaysOn: onDemand && cam.AlwaysOn,
+		h:          h,
+		stat:       StreamStat{Camera: cam.Name, Stream: st, OnDemand: onDemand},
+		onDemand:   onDemand,
+		alwaysOn:   onDemand && cam.AlwaysOn,
+		motionWake: cam.WakesForMotion(),
+		wakeOnRTSP: onDemand && cam.WakeOnRTSP && st == "main",
 	}
 }
 
@@ -311,17 +330,18 @@ func (s *Supervisor) CameraConfig(name string) (stream.Config, bool) {
 	return stream.Config{}, false
 }
 
-// AttachSinks gives every stream named in a camera's rtsp list a frame sink,
-// built by sinkFor.
+// AttachSinks gives every always-on stream a frame sink, built by sinkFor,
+// which is told whether the camera's rtsp list names the stream. In-process
+// readers (the frames feed, HomeKit live view) want every stream; RTSP only
+// the named ones, and that choice is the factory's.
 //
 // It takes a factory rather than an RTSP server so this package does not
 // depend on that one: the supervisor's job is running camera connections, and
-// which outputs consume them is not its concern. A camera with no rtsp entry
-// keeps a nil sink, which is the state the HTTP path has always run in.
+// which outputs consume them is not its concern.
 //
 // Call before Run. It panics afterwards rather than racing a live fleet,
 // matching setBackoff.
-func (s *Supervisor) AttachSinks(sinkFor func(camera, stream string) stream.FrameSink) {
+func (s *Supervisor) AttachSinks(sinkFor func(camera, stream string, rtsp bool) stream.FrameSink) {
 	if s.started.Load() {
 		panic("supervisor: AttachSinks called after Run")
 	}
@@ -349,14 +369,36 @@ func (s *Supervisor) AttachPresence(presenceFor func(camera string, h *hub.Hub) 
 	s.mu.Unlock()
 }
 
+// AttachRTSPReaders tells the supervisor how many RTSP readers a camera's
+// presence stream has, so a battery camera with wake_on_rtsp wakes for
+// them as for a viewer on the page. Call before Run, like AttachSinks.
+func (s *Supervisor) AttachRTSPReaders(readers func(camera string) int) {
+	if s.started.Load() {
+		panic("supervisor: AttachRTSPReaders called after Run")
+	}
+	s.mu.Lock()
+	s.rtspReaders = readers
+	for _, e := range s.entries {
+		s.applySinkLocked(e)
+	}
+	s.mu.Unlock()
+}
+
 // applySinkLocked gives e a frame sink if its camera asked for this stream
 // over RTSP. Caller holds s.mu.
 func (s *Supervisor) applySinkLocked(e *entry) {
+	if e.wakeOnRTSP && s.rtspReaders != nil {
+		name, readers := e.cfg.Name, s.rtspReaders
+		e.rtspReaders = func() int { return readers(name) }
+	}
 	// A battery camera's on-demand stream never feeds RTSP directly: a
 	// recorder pulling it would hold the camera awake around the clock.
 	// Its main stream feeds the presence stream instead, which a recorder
 	// can hold open because it never reaches the camera.
-	if e.onDemand {
+	// An always-on camera is held awake anyway, so its streams feed RTSP
+	// like a wired camera's: a battery camera on a power adapter recording
+	// its main stream and detecting on its sub (#68).
+	if e.onDemand && !e.alwaysOn {
 		if s.presenceFor != nil && e.cfg.Stream == "main" {
 			// The hub goes in so the sink can read the camera's kept still
 			// without calling back into the supervisor, whose lock is
@@ -368,12 +410,7 @@ func (s *Supervisor) applySinkLocked(e *entry) {
 	if s.sinkFor == nil {
 		return
 	}
-	for _, want := range e.rtsp {
-		if want == e.cfg.Stream {
-			e.cfg.Sink = s.sinkFor(e.cfg.Name, e.cfg.Stream)
-			return
-		}
-	}
+	e.cfg.Sink = s.sinkFor(e.cfg.Name, e.cfg.Stream, slices.Contains(e.rtsp, e.cfg.Stream))
 }
 
 // setBackoff overrides the backoff parameters. Unexported: production code
@@ -636,6 +673,9 @@ func sameStream(e *entry, cam config.Camera) bool {
 	_, onDemand := cameraStreams(cam)
 	return e.onDemand == onDemand &&
 		e.alwaysOn == (onDemand && cam.AlwaysOn) &&
+		e.motionWake == cam.WakesForMotion() &&
+		e.wakeOnRTSP == (onDemand && cam.WakeOnRTSP && e.cfg.Stream == "main") &&
+		e.cfg.Sleeps == cam.Sleeps() &&
 		e.cfg.Address == cam.Address &&
 		e.cfg.Channel == cam.Channel &&
 		e.cfg.NVRZoomPin == cam.NVRZoomPin &&
@@ -643,6 +683,7 @@ func sameStream(e *entry, cam config.Camera) bool {
 		e.cfg.UID == cam.UID &&
 		e.cfg.Username == cam.Username &&
 		e.cfg.Password == cam.Password &&
+		e.cfg.OneConnection == cam.OneConnection &&
 		slices.Contains(cam.RTSP, e.cfg.Stream) == slices.Contains(e.rtsp, e.cfg.Stream)
 }
 

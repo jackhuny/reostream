@@ -22,6 +22,9 @@ func discoveryByTopic(t *testing.T, msgs []discoveryMessage) map[string]map[stri
 	t.Helper()
 	out := map[string]map[string]any{}
 	for _, m := range msgs {
+		if strings.HasPrefix(m.Topic, haDiscoveryPrefix+"/update/") {
+			continue // reostream's own update entity, not the camera's; see haupdate_test.go
+		}
 		var doc map[string]any
 		if err := json.Unmarshal(m.Payload, &doc); err != nil {
 			t.Fatalf("%s: payload is not JSON: %v", m.Topic, err)
@@ -76,8 +79,23 @@ func TestDiscoveryForABatteryCamera(t *testing.T) {
 	docs := discoveryByTopic(t, haDiscoveryMessages("cams", "", []config.Camera{
 		{Name: "garden", UID: "95270000ABCDEFGH", Address: "192.0.2.20", Streams: []string{"main"}},
 	}))
-	if len(docs) != 2 {
-		t.Fatalf("got %v, want motion and battery", docs)
+	// Person, vehicle and animal come from the camera's clip of each
+	// motion (#37).
+	if len(docs) != 5 {
+		t.Fatalf("got %v, want motion, battery, person, vehicle and animal", docs)
+	}
+	for _, k := range []string{"person", "vehicle", "animal"} {
+		if docs["homeassistant/binary_sensor/reostream_garden/"+k+"/config"]["device_class"] != "occupancy" {
+			t.Errorf("battery camera has no %s", k)
+		}
+	}
+	// Without its waking watched, nothing reports them.
+	off := false
+	quiet := discoveryByTopic(t, haDiscoveryMessages("cams", "", []config.Camera{
+		{Name: "garden", UID: "95270000ABCDEFGH", Address: "192.0.2.20", Streams: []string{"main"}, MotionWake: &off},
+	}))
+	if len(quiet) != 2 {
+		t.Fatalf("with motion_wake = false got %v, want motion and battery", quiet)
 	}
 	if _, ok := docs["homeassistant/binary_sensor/reostream_garden/motion/config"]; !ok {
 		t.Error("battery camera has no motion")
@@ -104,10 +122,10 @@ func TestDiscoveryForABatteryCamera(t *testing.T) {
 // A camera behind an NVR has no alert connection, so it has nothing to
 // announce unless something else reports its motion.
 func TestDiscoveryForARecorderChannel(t *testing.T) {
-	if msgs := haDiscoveryMessages("reostream", "", []config.Camera{
+	if docs := discoveryByTopic(t, haDiscoveryMessages("reostream", "", []config.Camera{
 		{Name: "ch2", Address: "192.0.2.30", Channel: 2, Streams: []string{"main"}},
-	}); len(msgs) != 0 {
-		t.Fatalf("an NVR channel announced %d entities with nothing reporting them", len(msgs))
+	})); len(docs) != 0 {
+		t.Fatalf("an NVR channel announced %d entities with nothing reporting them", len(docs))
 	}
 	docs := discoveryByTopic(t, haDiscoveryMessages("reostream", "", []config.Camera{
 		{Name: "ch2", Address: "192.0.2.30", Channel: 2, Streams: []string{"main"}, MotionTopic: "frigate/ch2/motion"},
@@ -259,7 +277,19 @@ func writeEventsConfig(t *testing.T, path, broker string, discovery bool, cams .
 		// entity to announce without the relay dialing anything.
 		fmt.Fprintf(&b, "\n[[camera]]\nname = %q\naddress = \"192.0.2.%d\"\nchannel = 1\nusername = \"admin\"\npassword = \"\"\nstreams = [\"main\"]\nmotion_topic = \"other/%s/motion\"\n", name, i+10, name)
 	}
-	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+	replaceConfig(t, path, b.String())
+}
+
+// replaceConfig swaps the file in whole, as the config page's save does.
+// Written in place, a sync still running from the server's start can read
+// it half written, empty, and take that for the config.
+func replaceConfig(t *testing.T, path, text string) {
+	t.Helper()
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -276,8 +306,8 @@ func TestRelayAnnouncesAndRetractsCameras(t *testing.T) {
 
 	s := newTestServer(t, noCamera(Options{ConfigPath: path, AllowNoPassword: true}))
 	t.Cleanup(func() {
-		// relay is the process's one relay; leave it stopped for the
-		// next test.
+		// Stop the relay, so its connection to the broker ends with the
+		// test.
 		os.WriteFile(path, []byte("listen = \"0.0.0.0:8560\"\n"), 0o600)
 		s.syncRelay()
 	})
@@ -340,7 +370,7 @@ func TestHAInitialStates(t *testing.T) {
 	}
 	want := []string{
 		"reostream/drive/motion=OFF", "reostream/drive/person=OFF", "reostream/drive/vehicle=OFF", "reostream/drive/animal=OFF",
-		"reostream/porch/motion=OFF",
+		"reostream/porch/motion=OFF", "reostream/porch/person=OFF", "reostream/porch/vehicle=OFF", "reostream/porch/animal=OFF",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %v\nwant %v", got, want)

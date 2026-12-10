@@ -112,9 +112,15 @@ type Config struct {
 	Stream       string // "main", "sub" or "extern"
 	Channel      int    // the camera's channel on a hub or NVR; 0 on its own
 	UID          string // a battery camera's UID; empty for one on TCP
+	// Sleeps is a battery camera, with a UID or behind a Home Hub.
+	Sleeps bool
 
 	// HoldPicture is the camera's hold_picture setting (see config.Camera).
 	HoldPicture bool
+
+	// OneConnection shares one connection between all of the camera's
+	// streams (config.Camera.OneConnection).
+	OneConnection bool
 
 	// Rotate is the camera's rotate setting (see config.Camera); nil
 	// leaves it to what the camera says at login.
@@ -209,6 +215,8 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 		Channel:     cfg.Channel,
 		UID:         cfg.UID,
 		IdleTimeout: cfg.IdleTimeout,
+
+		OneConnection: cfg.OneConnection,
 	}
 	// Behind an NVR or Home Hub the stream is a reader on a connection
 	// other streams share (see baichuan.Shared); a camera on its own still
@@ -216,16 +224,34 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 	var conn *baichuan.Conn
 	var sub *baichuan.Sub
 	var src source
-	if p := currentPool(); p != nil {
+	p := currentPool()
+	if p == nil && cfg.OneConnection {
+		// Recorder sharing turned off still leaves a camera that allows
+		// one connection needing it.
+		p = oneConnectionPool
+	}
+	askedMobile := false
+	if p != nil {
 		channel, want := cfg.Channel, kind
 		if zoom {
-			// A recorder offers no lens of its own to unlock: the zoom
-			// is asked for as the channel it has always been asked for,
-			// without channel 0's sub stream, which on a recorder is
-			// another camera's picture.
-			channel = zoomChannel
+			// Behind a recorder the second lens is the camera's own
+			// channel's extern stream. That is what the Reolink app asks a
+			// Home Hub for (#27: a capture of the app opening a TrackMix's
+			// zoom view on hub channel 3 asked externStream on channel 3,
+			// and never channel 1). Channel 1, asked before, was another
+			// camera's picture on any other channel, and on channel 1 the
+			// wide lens again.
+			want = baichuan.StreamExtern
+			// zoom_sub is the lens's Fluent stream, which an RLN36 serves
+			// as mobileStream (#31). A recorder that sends nothing for it
+			// is marked, and zoom_sub then reads the zoom picture as before.
 			if cfg.Stream == "zoom_sub" {
-				want = baichuan.StreamSub
+				if zoomSubOnExtern(cfg.Name) {
+					zoomSubOnce(cfg.Name)
+				} else {
+					want = baichuan.StreamMobile
+					askedMobile = true
+				}
 			}
 		}
 		sub, conn, err = p.Open(ctx, cfg.Address, opts, channel, want)
@@ -291,7 +317,7 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 			cancel()
 		}
 		if err == nil {
-			ss.SetSpeaker(sup.CanTalk())
+			ss.SetSpeaker(sup.CanTalkOn(cfg.Channel))
 		}
 	}
 
@@ -340,8 +366,10 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 
 	d := baichuan.NewDepacketizer()
 	// waitKey drops P frames after a lost video packet until a keyframe
-	// arrives (see Depacketizer.TakeGap).
-	waitKey := false
+	// arrives (see Depacketizer.TakeGap). A reader joining a recorder's
+	// stream another reader already has starts at a packet, not a
+	// keyframe (see Shared.demux), so it starts out waiting.
+	waitKey := sub != nil
 	var mux *ts.Muxer
 	var reportedDroppedAudio int
 	// Frames whose timestamp was held because the camera's time went
@@ -372,7 +400,18 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 			return ctx.Err()
 		case <-watch:
 			if time.Since(lastMedia) >= mediaTimeout {
-				return fmt.Errorf("stream: %s: no video frame in %s: the recorder is sending other channels but not this one", cfg.Name, mediaTimeout)
+				// A battery camera paired to a Home Hub looks just like
+				// this while it sleeps, and is retried, and so woken, in a
+				// loop until it is marked one (#43).
+				if _, worked := zoomSubMobile.Load(cfg.Name); askedMobile && !gotVideo && !worked {
+					useZoomSubOnExtern(cfg.Name)
+					return fmt.Errorf("stream: %s: no video frame in %s: the recorder sends no Fluent stream (mobileStream) for the second lens; zoom_sub reads the zoom picture from now on", cfg.Name, mediaTimeout)
+				}
+				hint := ""
+				if !cfg.Sleeps {
+					hint = " (if it is a battery camera on a Home Hub, it may be asleep: set battery = true for it)"
+				}
+				return fmt.Errorf("stream: %s: no video frame in %s: the recorder is sending other channels but not this one%s", cfg.Name, mediaTimeout, hint)
 			}
 		case msg, open := <-src.Messages():
 			if !open {
@@ -426,6 +465,9 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 						lastMedia = time.Now()
 						if !gotVideo && streaming {
 							conn.SetIdleTimeout(streamingIdleTimeout)
+						}
+						if askedMobile && !gotVideo {
+							zoomSubMobile.Store(cfg.Name, true)
 						}
 						gotVideo = true
 						if mux == nil {
@@ -503,10 +545,7 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 						if cfg.Sink != nil {
 							cfg.Sink.Frame(f)
 						}
-						if pkt, key := mux.FrameWithKey(f); pkt != nil {
-							h.PublishKey(pkt, key)
-							h.RecordFrame(len(pkt))
-						}
+						publishVideo(h, mux, f)
 						if f.Kind == baichuan.FrameIFrame {
 							// Kept for the snapshot endpoint, which serves
 							// this raw elementary stream directly rather
@@ -538,10 +577,7 @@ func Run(ctx context.Context, cfg Config, h *hub.Hub) (err error) {
 						if cfg.Sink != nil {
 							cfg.Sink.Frame(f)
 						}
-						if pkt := mux.Frame(f); pkt != nil {
-							h.Publish(pkt)
-							h.AddAudioFrames(1)
-						}
+						publishAudio(h, mux, f)
 						if dropped := mux.DroppedAudio(); dropped > reportedDroppedAudio {
 							h.AddDroppedAudio(dropped - reportedDroppedAudio)
 							reportedDroppedAudio = dropped
@@ -624,6 +660,35 @@ func droppedEarlyAudio(kind baichuan.FrameKind) bool {
 // sub stream is channel 1 sub on handle 257 (256 + channel, as for
 // channel 0).
 const zoomChannel = 1
+
+// zoomSubOnce says, once per camera, that behind this recorder zoom_sub is
+// the same picture as zoom.
+var zoomSubSaid sync.Map
+
+func zoomSubOnce(name string) {
+	if _, said := zoomSubSaid.LoadOrStore(name, true); !said {
+		log.Printf("stream: %s: behind this recorder the second lens has one stream, so zoom_sub is the same picture as zoom", name)
+	}
+}
+
+// zoomSubExtern holds the cameras whose recorder sent nothing for the
+// second lens's mobileStream, so their zoom_sub reads externStream, the
+// zoom picture. It lasts until reostream restarts.
+var zoomSubExtern sync.Map
+
+func zoomSubOnExtern(name string) bool {
+	_, ok := zoomSubExtern.Load(name)
+	return ok
+}
+
+func useZoomSubOnExtern(name string) { zoomSubExtern.Store(name, true) }
+
+// zoomSubMobile holds the cameras whose recorder has sent zoom_sub video on
+// mobileStream. A later attempt with nothing is the recorder pausing the
+// channel, not one without a Fluent stream: an RLN36 paused a whole
+// channel for a minute, and zoom_sub was moved to the zoom picture for
+// good (#31).
+var zoomSubMobile sync.Map
 
 // isZoom reports whether stream is one of the zoom lens's two streams.
 func isZoom(stream string) bool {

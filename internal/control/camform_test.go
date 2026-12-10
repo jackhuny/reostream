@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"html"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -475,5 +476,168 @@ func TestUpsertNeverAppendsADuplicateName(t *testing.T) {
 	text := "[[\"camera\"]]\nname = \"porch\"\naddress = \"192.0.2.50\"\nstreams = [\"main\"]\n"
 	if _, err := upsertCameraBlock(text, config.Camera{Name: "porch", Address: "192.0.2.99", Streams: []string{"main"}}); err == nil {
 		t.Fatal("appended a second block for a name the file already has")
+	}
+}
+
+// #43: the battery row on a hub camera saves battery and wake_on_rtsp, an
+// edit without the row keeps them, and a battery camera serves only its
+// presence stream over RTSP.
+func TestFormBatteryRowOnAHubCamera(t *testing.T) {
+	cfg := &config.Config{
+		RTSP: &config.RTSPConfig{Listen: ":8561"},
+		Cameras: []config.Camera{
+			{Name: "doorbell", Address: "192.0.2.20", Channel: 1, Streams: []string{"main", "sub"}, RTSP: []string{"main", "sub"}},
+		},
+	}
+	form := url.Values{
+		"name": {"doorbell"}, "address": {"192.0.2.20"}, "username": {"admin"},
+		"password": {passwordUnchanged}, "streams": {"main", "sub"},
+		"battery_field": {"1"}, "battery": {"1"}, "wake_on_rtsp": {"1"},
+	}
+	if err := applyCameraForm(cfg, form); err != nil {
+		t.Fatal(err)
+	}
+	c := cfg.Cameras[0]
+	if !c.Battery || !c.WakeOnRTSP || c.Channel != 1 {
+		t.Fatalf("saved %+v", c)
+	}
+	if len(c.RTSP) != 1 || c.RTSP[0] != "main" {
+		t.Fatalf("rtsp = %v, want [main]", c.RTSP)
+	}
+	text := cameraBlockText(c)
+	if !strings.Contains(text, "battery = true\n") || !strings.Contains(text, "wake_on_rtsp = true\n") {
+		t.Fatalf("block text:\n%s", text)
+	}
+
+	// An edit from a form without the row keeps both.
+	delete(form, "battery_field")
+	delete(form, "battery")
+	delete(form, "wake_on_rtsp")
+	if err := applyCameraForm(cfg, form); err != nil {
+		t.Fatal(err)
+	}
+	if c := cfg.Cameras[0]; !c.Battery || !c.WakeOnRTSP {
+		t.Fatalf("an edit without the battery row dropped it: %+v", c)
+	}
+
+	// Unticking battery turns wake_on_rtsp off with it.
+	form.Set("battery_field", "1")
+	form.Set("wake_on_rtsp", "1")
+	if err := applyCameraForm(cfg, form); err != nil {
+		t.Fatal(err)
+	}
+	if c := cfg.Cameras[0]; c.Battery || c.WakeOnRTSP {
+		t.Fatalf("unticked battery saved %+v", c)
+	}
+}
+
+// #48: motion_wake = false survives an edit on the Cameras page.
+func TestFormEditKeepsMotionWakeOff(t *testing.T) {
+	off := false
+	cfg := &config.Config{Cameras: []config.Camera{
+		{Name: "porch", Address: "1.1.1.1", UID: "95270000TESTUID1", Password: "x", MotionWake: &off},
+	}}
+	form := url.Values{"name": {"porch"}, "address": {"1.1.1.1"}, "uid": {"95270000TESTUID1"}, "password": {passwordUnchanged}}
+	if err := applyCameraForm(cfg, form); err != nil {
+		t.Fatal(err)
+	}
+	if block := cameraBlockText(cfg.Cameras[0]); !strings.Contains(block, "motion_wake = false\n") {
+		t.Fatalf("block lost motion_wake = false:\n%s", block)
+	}
+}
+
+// A battery camera on a power adapter can be kept streaming from the page:
+// ticked, unticked, kept by a form without the row, and dropped for a camera
+// that does not sleep.
+func TestFormPowerRowSetsAlwaysOn(t *testing.T) {
+	cfg := &config.Config{Cameras: []config.Camera{
+		{Name: "porch", Address: "1.1.1.1", UID: "95270000TESTUID1", Password: "x"},
+	}}
+	form := url.Values{"name": {"porch"}, "address": {"1.1.1.1"}, "password": {passwordUnchanged},
+		"always_on_field": {"1"}, "always_on": {"1"}}
+	if err := applyCameraForm(cfg, form); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Cameras[0].AlwaysOn || !strings.Contains(cameraBlockText(cfg.Cameras[0]), "always_on = true\n") {
+		t.Fatalf("ticked: %+v", cfg.Cameras[0])
+	}
+
+	delete(form, "always_on_field")
+	delete(form, "always_on")
+	if err := applyCameraForm(cfg, form); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Cameras[0].AlwaysOn {
+		t.Fatal("a form without the row dropped always_on")
+	}
+
+	form.Set("always_on_field", "1")
+	if err := applyCameraForm(cfg, form); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Cameras[0].AlwaysOn {
+		t.Fatal("unticked, always_on stayed on")
+	}
+
+	// A hub camera unticked as a battery camera cannot be always on.
+	cfg = &config.Config{Cameras: []config.Camera{
+		{Name: "gate", Address: "192.0.2.20", Channel: 2, Battery: true, AlwaysOn: true},
+	}}
+	form = url.Values{"name": {"gate"}, "address": {"192.0.2.20"}, "password": {passwordUnchanged},
+		"streams": {"main"}, "battery_field": {"1"}, "always_on_field": {"1"}, "always_on": {"1"}}
+	if err := applyCameraForm(cfg, form); err != nil {
+		t.Fatal(err)
+	}
+	if c := cfg.Cameras[0]; c.Battery || c.AlwaysOn {
+		t.Fatalf("not a battery camera, saved %+v", c)
+	}
+}
+
+// The Cameras page shows the power row on a battery camera, ticked only
+// when always_on is set: off is the default.
+func TestCamerasPageShowsThePowerRow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	text := "[control]\nallow_no_password = true\n\n[[camera]]\nname = \"porch\"\naddress = \"192.0.2.9\"\nuid = \"95270000TESTUID1\"\nalways_on = true\n\n[[camera]]\nname = \"yard\"\naddress = \"192.0.2.10\"\nuid = \"95270000TESTUID2\"\n"
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestServer(t, Options{ConfigPath: path, AllowNoPassword: true})
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	resp, err := http.Get(ts.URL + "/cameras")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), `name="always_on" value="1" checked`) {
+		t.Fatalf("no ticked power row:\n%s", body)
+	}
+	if !strings.Contains(string(body), `name="always_on" value="1">`) {
+		t.Fatalf("the camera without always_on is not unticked:\n%s", body)
+	}
+}
+
+// Saved from the page, an always-on battery camera serves every stream it
+// pulls over RTSP, like a wired camera; one that sleeps serves only its
+// presence stream (#68).
+func TestFormAlwaysOnBatteryServesItsStreamsOverRTSP(t *testing.T) {
+	cfg := &config.Config{RTSP: &config.RTSPConfig{Listen: ":8554"}, Cameras: []config.Camera{
+		{Name: "pergola", Address: "1.1.1.1", UID: "95270000TESTUID1", Password: "x"},
+	}}
+	form := url.Values{"name": {"pergola"}, "address": {"1.1.1.1"}, "password": {passwordUnchanged},
+		"streams": {"main", "sub"}, "always_on_field": {"1"}, "always_on": {"1"}}
+	if err := applyCameraForm(cfg, form); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Cameras[0].RTSP; !slices.Equal(got, []string{"main", "sub"}) {
+		t.Fatalf("always on: rtsp %v, want main and sub", got)
+	}
+	form.Del("always_on")
+	if err := applyCameraForm(cfg, form); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Cameras[0].RTSP; !slices.Equal(got, []string{"main"}) {
+		t.Fatalf("sleeping: rtsp %v, want only main", got)
 	}
 }

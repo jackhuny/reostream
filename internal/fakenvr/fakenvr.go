@@ -38,6 +38,18 @@ const deviceInfo = `<?xml version="1.0" encoding="UTF-8" ?>
 </body>
 `
 
+// cameraInfo is a camera's login reply, for AsCamera: every camera has "ipc"
+// in its type.
+const cameraInfo = `<?xml version="1.0" encoding="UTF-8" ?>
+<body>
+<DeviceInfo version="1.1">
+<type>ipc</type>
+<channelNum>1</channelNum>
+<typeInfo>IPC</typeInfo>
+</DeviceInfo>
+</body>
+`
+
 // support is the recorder's Support document, cut down.
 const support = `<?xml version="1.0" encoding="UTF-8" ?>
 <body>
@@ -64,13 +76,49 @@ type Recorder struct {
 	// Gap is the pause between two media messages of one preview.
 	Gap time.Duration
 
-	mu       sync.Mutex
-	accepts  int
-	open     int
-	starts   []Preview
-	stops    []Preview
-	silent   map[int]bool
-	conns    map[net.Conn]bool
+	mu      sync.Mutex
+	accepts int
+	open    int
+	starts  []Preview
+	stops   []Preview
+	silent  map[int]bool
+	conns   map[net.Conn]bool
+	// running is each connection's previews by [channel, handle].
+	running map[net.Conn]map[[2]int]chan struct{}
+
+	// StopUnknownStartsMain models what #49 points at on an RLN8-410: a
+	// stop naming a handle the recorder no longer has (its camera
+	// dropped, see Forget) is taken as a new request with no stream type,
+	// so the main stream, and is served tagged with the stop's own offset,
+	// whose stream byte may be the sub stream's.
+	StopUnknownStartsMain bool
+
+	// NoCounterEcho clears the counter byte of every media message's
+	// offset, for a recorder that does not echo it: a client must still
+	// tell its previews apart by channel and stream.
+	NoCounterEcho bool
+
+	// StuckAfterDark models #62 on an RLN8-410. A preview asked for while
+	// its channel is dark (see Silence) is served once the channel comes
+	// back, under that request's offset, and a stop does not end it. Every
+	// later request for the channel on that connection is answered with an
+	// empty status reply carrying its offset, and no media. Only a new
+	// connection is served normally.
+	StuckAfterDark bool
+
+	// NoMobileStream never sends media to a mobileStream preview, for a
+	// recorder (a Home Hub, perhaps) that has no Fluent stream for a second
+	// lens.
+	NoMobileStream bool
+
+	// DeadIfAskedDark answers a preview asked for while its channel is
+	// dark (see Silence) and never sends it anything, even once the
+	// channel is back; only a new request for the channel is served (#31).
+	DeadIfAskedDark bool
+
+	// AsCamera logs in as a camera on its own rather than a recorder,
+	// for a camera that serves several previews on one connection (#44).
+	AsCamera bool
 	maxConns int
 }
 
@@ -78,7 +126,8 @@ type Recorder struct {
 // capture from internal/baichuan/testdata that begins with a login.
 func New(t testing.TB, capture []byte) *Recorder {
 	t.Helper()
-	r := &Recorder{Gap: time.Millisecond, silent: map[int]bool{}, conns: map[net.Conn]bool{}}
+	r := &Recorder{Gap: time.Millisecond, silent: map[int]bool{}, conns: map[net.Conn]bool{},
+		running: map[net.Conn]map[[2]int]chan struct{}{}}
 	off, n := 0, 0
 	for off < len(capture) {
 		h, hl, err := baichuan.DecodeHeader(capture[off:])
@@ -187,6 +236,21 @@ func (r *Recorder) Silence(channel int, on bool) {
 	r.mu.Unlock()
 }
 
+// Forget ends every preview of channel on every connection without a word
+// to the client, as a recorder does when that channel's camera drops.
+func (r *Recorder) Forget(channel int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, running := range r.running {
+		for key, stop := range running {
+			if key[0] == channel {
+				close(stop)
+				delete(running, key)
+			}
+		}
+	}
+}
+
 // DropAll closes every open connection, as a recorder rebooting would.
 func (r *Recorder) DropAll() {
 	r.mu.Lock()
@@ -247,7 +311,13 @@ func (r *Recorder) serve(c net.Conn) {
 	if _, err := in.Next(); err != nil {
 		return
 	}
-	if err := baichuan.NewWriter(c).Write(r.reply, []byte(deviceInfo)); err != nil {
+	login := deviceInfo
+	r.mu.Lock()
+	if r.AsCamera {
+		login = cameraInfo
+	}
+	r.mu.Unlock()
+	if err := baichuan.NewWriter(c).Write(r.reply, []byte(login)); err != nil {
 		return
 	}
 	in.SetAESKey(r.key)
@@ -257,6 +327,16 @@ func (r *Recorder) serve(c net.Conn) {
 	done := make(chan struct{})
 	defer close(done)
 	running := map[[2]int]chan struct{}{}
+	// pinned is each channel StuckAfterDark has stuck on this connection.
+	pinned := map[int]bool{}
+	r.mu.Lock()
+	r.running[c] = running
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.running, c)
+		r.mu.Unlock()
+	}()
 	for {
 		m, err := in.Next()
 		if err != nil {
@@ -288,18 +368,49 @@ func (r *Recorder) serve(c net.Conn) {
 		if req.Preview.StreamType == "" {
 			r.mu.Lock()
 			r.stops = append(r.stops, p)
-			r.mu.Unlock()
-			if stop := running[key]; stop != nil {
+			stop := running[key]
+			if stop != nil {
 				close(stop)
 				delete(running, key)
+			}
+			phantom := stop == nil && r.StopUnknownStartsMain
+			if phantom {
+				stop = make(chan struct{})
+				running[key] = stop
+			}
+			r.mu.Unlock()
+			if phantom {
+				go r.send(c, m.Header.EncOffset, p.Channel, stop, done)
 			}
 			continue
 		}
 		r.mu.Lock()
 		r.starts = append(r.starts, p)
+		stuck := r.StuckAfterDark
 		r.mu.Unlock()
+		if stuck {
+			ack := baichuan.Header{MsgID: baichuan.MsgIDVideo, Class: baichuan.ClassModern24, EncOffset: m.Header.EncOffset}
+			if out.Write(ack, nil) != nil {
+				return
+			}
+			switch {
+			case pinned[p.Channel]:
+				continue
+			case r.isSilent(p.Channel):
+				pinned[p.Channel] = true
+				// Nothing ends it but the connection.
+				go r.send(c, m.Header.EncOffset, p.Channel, make(chan struct{}), done)
+				continue
+			}
+		}
+		r.mu.Lock()
 		stop := make(chan struct{})
 		running[key] = stop
+		dead := r.DeadIfAskedDark && r.silent[p.Channel] || r.NoMobileStream && p.Stream == baichuan.StreamMobile
+		r.mu.Unlock()
+		if dead {
+			continue
+		}
 		// The reply carries the request's own offset, which is how a
 		// client tells which preview a message belongs to.
 		go r.send(c, m.Header.EncOffset, p.Channel, stop, done)
@@ -322,6 +433,11 @@ func (r *Recorder) send(c net.Conn, offset uint32, channel int, stop, done <-cha
 		}
 		msg := append([]byte(nil), r.media[i]...)
 		msg[12], msg[13], msg[14], msg[15] = byte(offset), byte(offset>>8), byte(offset>>16), byte(offset>>24)
+		r.mu.Lock()
+		if r.NoCounterEcho {
+			msg[14] = 0
+		}
+		r.mu.Unlock()
 		if _, err := c.Write(msg); err != nil {
 			return
 		}

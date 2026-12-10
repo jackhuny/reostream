@@ -33,6 +33,9 @@
   }
   function url(c, download) {
     if (c.dataset.saved) return base.replace(/\/clip$/, '/saved') + '?f=' + encodeURIComponent(c.dataset.saved) + (download ? '&download=1' : '');
+    // A talk recording is MPEG-TS on disk, so it plays through mpegts.js
+    // like a clip off the card, from its own file (talkrec.go).
+    if (c.dataset.talk) return base.replace(/\/clip$/, '/talk') + '?f=' + encodeURIComponent(c.dataset.talk) + (download ? '&download=1' : '');
     return base + '?start=' + c.dataset.start + '&end=' + c.dataset.end + '&stream=' + stream +
       '&audio=' + c.dataset.audio + (download ? '&download=1' : '');
   }
@@ -45,6 +48,7 @@
     c.scrollIntoView({block: 'nearest'});
     now.textContent = c.dataset.start.replace('T', ' ') + ' → ' + c.dataset.end.slice(11);
     dl.href = url(c, true); dl.hidden = false;
+    del.hidden = !c.dataset.talk; confirmBox.hidden = true;
     stop();
     if (c.dataset.saved) {
       // Saved here: a plain file the browser plays and seeks on its own.
@@ -73,6 +77,22 @@
     video.addEventListener('playing', function once() { video.removeEventListener('playing', once); empty.hidden = true; });
     if (window.reostreamAudio) reostreamAudio.play(video); else video.play().catch(function () {});
   }
+  // Talk recordings are reostream's own files, so they can be deleted
+  // here (#55); clips on the camera's card are the camera's business.
+  var del = document.getElementById('rec-del'), confirmBox = document.getElementById('rec-confirm');
+  function remove(form) {
+    fetch(base.replace(/\/clip$/, '/talk/delete'), {method: 'POST', body: new URLSearchParams(form)})
+      .then(function (r) { return r.ok ? location.reload() : r.text().then(function (t) { throw new Error(t); }); })
+      .catch(function (err) { confirmBox.hidden = true; now.textContent = 'Could not delete: ' + err.message; });
+  }
+  if (del) {
+    del.addEventListener('click', function () { confirmBox.hidden = false; del.hidden = true; });
+    document.getElementById('rec-del-no').addEventListener('click', function () { confirmBox.hidden = true; del.hidden = false; });
+    document.getElementById('rec-del-one').addEventListener('click', function () {
+      if (cur >= 0 && clips[cur].dataset.talk) { stop(); remove({f: clips[cur].dataset.talk}); }
+    });
+    document.getElementById('rec-del-all').addEventListener('click', function () { stop(); remove({all: '1'}); });
+  }
   clips.forEach(function (c, i) { c.addEventListener('click', function () { play(i); }); });
   spans.forEach(function (s) { s.addEventListener('click', function () { play(+s.dataset.i); }); });
   function step(d) {
@@ -80,6 +100,27 @@
       if (!clips[i].parentNode.hidden) { play(i); return; }
     }
   }
+  // Playback speed (#61), the browser's own rate, so nothing is re-encoded.
+  // Loading a clip resets playbackRate to defaultPlaybackRate, so both are
+  // set, which keeps the speed from one clip to the next. A clip read from
+  // the camera only arrives as fast as the camera sends it, so at the top
+  // speeds it pauses to load; a saved one does not.
+  var speedOpts = Array.prototype.slice.call(document.querySelectorAll('.rec-speed .seg-opt'));
+  var rates = speedOpts.map(function (o) { return +o.dataset.rate; });
+  var speed = 1;
+  function setSpeed(r) {
+    speed = r;
+    video.defaultPlaybackRate = r;
+    video.playbackRate = r;
+    speedOpts.forEach(function (o) { o.setAttribute('aria-checked', +o.dataset.rate === r ? 'true' : 'false'); });
+  }
+  speedOpts.forEach(function (o) { o.addEventListener('click', function () { setSpeed(+o.dataset.rate); }); });
+  video.addEventListener('loadedmetadata', function () { if (video.playbackRate !== speed) video.playbackRate = speed; });
+  function stepSpeed(d) {
+    var i = rates.indexOf(speed) + d;
+    if (i >= 0 && i < rates.length) setSpeed(rates[i]);
+  }
+
   document.getElementById('rec-prev').addEventListener('click', function () { step(-1); });
   document.getElementById('rec-next').addEventListener('click', function () { step(1); });
   video.addEventListener('ended', function () { step(1); });
@@ -107,5 +148,7 @@
     if (t === 'INPUT' || t === 'TEXTAREA') return;
     if (e.key === 'ArrowRight' && e.altKey) step(1);
     if (e.key === 'ArrowLeft' && e.altKey) step(-1);
+    if (e.key === '>') stepSpeed(1);
+    if (e.key === '<') stepSpeed(-1);
   });
 })();

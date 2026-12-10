@@ -293,10 +293,7 @@ func publishNativeVideo(cfg Config, h *hub.Hub, out *tsOutput, mux **ts.Muxer, f
 	if cfg.Sink != nil {
 		cfg.Sink.Frame(f)
 	}
-	if pkt, key := (*mux).FrameWithKey(f); pkt != nil {
-		h.PublishKey(pkt, key)
-		h.RecordFrame(len(pkt))
-	}
+	publishVideo(h, *mux, f)
 	if f.Kind == baichuan.FrameIFrame {
 		h.SetKeyframe(f.Codec, f.Video())
 	}

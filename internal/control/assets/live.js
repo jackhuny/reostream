@@ -73,6 +73,18 @@
     ptz.querySelectorAll('.ptz-preset').forEach(function (b) {
       b.addEventListener('click', function () { post(base + '/preset', {op: 'goto', id: b.dataset.id}); });
     });
+    // Delete goes over the camera's web API (ptz.go deletePreset); the page
+    // reloads to show the list the camera now has.
+    ptz.querySelectorAll('.ptz-preset-del').forEach(function (b) {
+      b.addEventListener('click', function () {
+        if (!askFirst('Delete the saved view "' + b.dataset.name + '"?')) return;
+        enqueue(function () {
+          return fetch(base + '/preset', {method: 'POST', body: new URLSearchParams({op: 'delete', id: b.dataset.id})})
+            .then(function (r) { if (!r.ok) return r.text().then(function (t) { throw new Error(t); }); location.reload(); })
+            .catch(function (e) { note.textContent = 'Not deleted: ' + e.message; });
+        });
+      });
+    });
     var save = ptz.querySelector('.ptz-save');
     if (save) {
       save.addEventListener('submit', function (e) {
@@ -160,12 +172,25 @@
   // when switching stream) arrives after the new player has started, and
   // must not read as the viewer pausing it. Cleared once video plays.
   var userPaused = false, ignorePause = false, switching = false;
-  video.addEventListener('playing', function () { switching = false; });
+  video.addEventListener('playing', function () { switching = false; video.removeAttribute('poster'); });
   video.addEventListener('pause', function () {
     if (ignorePause || switching || !player) return;
     userPaused = true;
+    hold();
     stop();
   });
+  // Tearing the player down empties the element, which leaves a flat gray
+  // box that reads as broken (a click on the picture pauses it, 12-03).
+  // The last frame stays up as the poster until play goes live again.
+  function hold() {
+    if (!video.videoWidth) return;
+    try {
+      var c = document.createElement('canvas');
+      c.width = video.videoWidth; c.height = video.videoHeight;
+      c.getContext('2d').drawImage(video, 0, 0);
+      video.poster = c.toDataURL('image/jpeg', 0.85);
+    } catch (e) {}
+  }
   video.addEventListener('play', function () {
     if (userPaused && current) {
       userPaused = false;
@@ -341,6 +366,26 @@
         .catch(function (e) { alertNote('Floodlight: ' + e.message); })
         .then(function () { flood.disabled = false; });
     });
+  }
+  // The light changes by itself too (a motion timer, the schedule, the
+  // Reolink app), so the button follows it while the page is in view.
+  // reostream answers from the camera's own report when its alert
+  // connection runs, else reads the light, at most every 10 seconds.
+  if (flood && box.dataset.battery !== '1') {
+    setInterval(function () {
+      if (document.hidden || flood.disabled) return;
+      fetch(pageBase + '/cameras/' + encodeURIComponent(flood.dataset.camera) + '/floodlight/now', {credentials: 'same-origin'})
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (st) {
+          if (!st || !st.known || flood.disabled) return;
+          var lit = flood.getAttribute('aria-pressed') === 'true';
+          if (st.lit === lit) return;
+          // Lit by itself, the button puts it out by returning it to
+          // what it does on its own (data-was, from the page's load).
+          flood.setAttribute('aria-pressed', st.lit ? 'true' : 'false');
+        })
+        .catch(function () {});
+    }, 5000);
   }
   // Siren: one press sounds it once, for about 3 seconds; it stops by
   // itself.

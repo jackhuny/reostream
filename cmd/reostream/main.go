@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/VoltTech21/reostream/internal/config"
 	"github.com/VoltTech21/reostream/internal/control"
 	"github.com/VoltTech21/reostream/internal/frames"
+	"github.com/VoltTech21/reostream/internal/homekit"
 	"github.com/VoltTech21/reostream/internal/hub"
 	"github.com/VoltTech21/reostream/internal/presence"
 	"github.com/VoltTech21/reostream/internal/rtsp"
@@ -76,7 +78,7 @@ const headerTimeout = 10 * time.Second
 
 func main() {
 	configFlag := flag.String("config", "", "path to the TOML config file (default: <data>/config.toml)")
-	dataDir := flag.String("data", "/data", "data directory; holds config.toml when -config is not set")
+	dataDir := flag.String("data", defaultDataDir(), "data directory; holds config.toml when -config is not set (default /data if it exists, else ./reostream-data)")
 	listenOverride := flag.String("listen", "", "HTTP listen address, overriding the config file's")
 	rtspListenOverride := flag.String("rtsp-listen", "", "RTSP listen address, overriding the config file's [rtsp].listen; turns RTSP on if the config has no [rtsp] section")
 	controlListenOverride := flag.String("control-listen", "", "address for the page, overriding the config file's [control].listen. Symmetric with -listen; mostly useful for moving the page off 8562 without editing the config")
@@ -86,6 +88,9 @@ func main() {
 	haIngress := flag.Bool("ha-ingress", false, "trust Home Assistant's ingress proxy (172.30.32.2) to say the page's path prefix and to have signed the user in. Set by the Home Assistant add-on; nothing else should need it")
 	recorderStreams := flag.Int("recorder-streams-per-connection", -1, fmt.Sprintf("how many streams one connection to an NVR or Home Hub carries before another is opened (default %d); 0 gives every stream its own connection, which a recorder that holds about ten connections runs out of. Cameras on their own always get one connection per stream", baichuan.DefaultMaxPreviews))
 	flag.Parse()
+	// The first line of every log, so a log pasted into an issue says what
+	// it came from.
+	log.Printf("reostream %s starting (%s/%s)", control.Version(), runtime.GOOS, runtime.GOARCH)
 	stream.SetRecorderSharing(*recorderStreams)
 
 	d, err := startup(*configFlag, *dataDir, *listenOverride, *rtspListenOverride, *controlListenOverride, *streamBase,
@@ -193,6 +198,12 @@ func startup(configFlag, dataDir, listenOverride, rtspListenOverride, controlLis
 	// use it instead of inventing its own lifecycle.
 	supCtx, cancelSup := context.WithCancel(context.Background())
 
+	// Every start, claimed or not: the claim itself works on a folder in
+	// memory, and is only lost at the host's next restart (#46).
+	if w := control.DataDirWarning(filepath.Dir(configPath)); w != "" {
+		log.Printf("reostream: WARNING: %s", w)
+	}
+
 	var cfg *config.Config
 	// firstRun defers the "not yet claimed" logging until after the control
 	// server exists, because the message carries that server's one-time
@@ -278,21 +289,39 @@ func startup(configFlag, dataDir, listenOverride, rtspListenOverride, controlLis
 			rtspSrv.RequireLogin(streamUser, streamPass)
 		}
 	}
-	sup.AttachSinks(func(camera, st string) stream.FrameSink {
+	// The HomeKit manager, made below; set before sup.Run starts the
+	// streams whose sinks pass it each camera's speaker answer.
+	var hkm *homekit.Manager
+	sup.AttachSinks(func(camera, st string, onRTSP bool) stream.FrameSink {
 		path := rtsp.Path(camera, st)
 		fs := framesSrv.Add(path)
-		if rtspSrv == nil {
-			return fs
+		hs := homekitSpeaker{camera: camera, hk: &hkm}
+		if rtspSrv == nil || !onRTSP {
+			return multiSink{fs, hs}
 		}
 		rs := rtspSrv.Add(path)
 		rs.SetTalker(cameraTalker{name: camera, sup: sup})
+		// The camera's sound as Opus on <camera>_opus, for go2rtc's
+		// WebRTC live view in place of an ffmpeg transcode, from main or
+		// sub, whichever is served (main preferred; see Stream.OpusFeed).
+		if st == "main" || st == "sub" {
+			op := rtspSrv.AddOpus(rtsp.Path(camera, "opus"))
+			// Only ever read live, so the talker's own voice coming
+			// back is kept out of it (#64): during talk it plays the
+			// camera's talk return, silenced where the speaker played
+			// (talk.LiveReturn), or for a camera without one, the
+			// stream's sound muted over the echo (talk.LiveMute).
+			op.SetMute(func(pcm []int16, at time.Time) bool { return talk.LiveMute(camera, pcm, at) })
+			op.SetTalkReturn(func() (<-chan []int16, func()) { return talk.LiveReturn(camera) })
+			return multiSink{rs, fs, op.OpusFeed(st == "main"), hs}
+		}
 		// hold_picture (#13): a battery camera has its presence stream
 		// for this instead.
 		go rs.Hold(supCtx, func() bool {
 			c, ok := sup.CameraConfig(camera)
-			return ok && c.HoldPicture && c.UID == ""
+			return ok && c.HoldPicture && !c.Sleeps
 		})
-		return multiSink{rs, fs}
+		return multiSink{rs, fs, hs}
 	})
 	// Battery cameras' last pictures live next to the config, so a restart
 	// keeps them.
@@ -301,9 +330,15 @@ func startup(configFlag, dataDir, listenOverride, rtspListenOverride, controlLis
 	// A battery camera's presence stream: what a recorder reads instead of
 	// the camera, so it can stay open around the clock. See internal/presence.
 	if rtspSrv != nil {
+		// Only a camera that sleeps: an always-on one serves its streams
+		// like a wired camera, so a missing one is a plain "turn it on".
 		rtspSrv.SetBattery(func(camera string) bool {
-			c, ok := sup.CameraConfig(camera)
-			return ok && c.UID != ""
+			h, ok := sup.Hub(camera + "/main")
+			return ok && h.OnDemand()
+		})
+		// wake_on_rtsp: a reader of the presence stream wakes the camera.
+		sup.AttachRTSPReaders(func(camera string) int {
+			return rtspSrv.Readers(rtsp.Path(camera, "main"))
 		})
 		sup.AttachPresence(func(camera string, h *hub.Hub) stream.FrameSink {
 			if p := presence.Lookup(camera); p != nil {
@@ -338,6 +373,7 @@ func startup(configFlag, dataDir, listenOverride, rtspListenOverride, controlLis
 	// run prints. Reading cfg.Control.Listen in any of them sends an
 	// operator who moved the port to a URL that answers nothing.
 	controlListen := ""
+	var ctl *control.Server
 	if cfg.Control != nil {
 		controlListen = cfg.Control.Listen
 	}
@@ -349,7 +385,7 @@ func startup(configFlag, dataDir, listenOverride, rtspListenOverride, controlLis
 		if page.basePath != "" {
 			basePath = page.basePath
 		}
-		ctl, err := control.New(control.Options{
+		c, err := control.New(control.Options{
 			BasePath:        basePath,
 			HAIngress:       page.haIngress,
 			Password:        cfg.Control.Password,
@@ -368,6 +404,7 @@ func startup(configFlag, dataDir, listenOverride, rtspListenOverride, controlLis
 			cancelSup()
 			return nil, fmt.Errorf("control: %w", err)
 		}
+		ctl = c
 		claimToken = ctl.ClaimToken()
 		// Listen here rather than inside ListenAndServe, so the address the
 		// kernel actually chose is knowable. With ":0" that is the only way
@@ -393,6 +430,40 @@ func startup(configFlag, dataDir, listenOverride, rtspListenOverride, controlLis
 			}
 		}()
 	}
+
+	// HomeKit (#32): wired cameras only, since every look from the Home app
+	// would wake a battery camera. Cameras added on the page join at the
+	// next start.
+	// HomeKit (#32). The manager runs the bridge while the config has a
+	// [homekit] section and follows the page's changes; it is there even
+	// when the section is not, so turning it on needs no restart.
+	hkOpts := homekit.ManagerOptions{
+		Dir:     filepath.Join(filepath.Dir(configPath), "homekit"),
+		Version: control.Version(),
+		Subscribe: func(camera, st string) (<-chan []byte, func(), bool) {
+			return framesSrv.Subscribe(rtsp.Path(camera, st))
+		},
+		// The Home app's talk button, through the RTSP back channel's
+		// own path to the camera's speaker.
+		Talk: func(ctx context.Context, camera string) (homekit.TalkSession, error) {
+			return cameraTalker{name: camera, sup: sup}.Open(ctx)
+		},
+		TalkSound:  talk.Listen,
+		TalkReturn: talk.LiveReturn,
+	}
+	if ctl != nil {
+		hkOpts.Snap = ctl.Snap
+	}
+	hkm = homekit.NewManager(hkOpts)
+	if ctl != nil {
+		ctl.SetHomeKit(hkm)
+	} else if err := hkm.Apply(cfg); err != nil {
+		log.Printf("homekit: %v", err)
+	}
+	go func() {
+		<-supCtx.Done()
+		hkm.Stop()
+	}()
 
 	// After the control server, so the message can carry its claim token,
 	// and before anything blocks: a fresh install must say what it is and
@@ -617,6 +688,26 @@ func runShutdown(cancel context.CancelFunc, runDone <-chan error, srv httpShutdo
 // <data>/config.toml, so starting the container with just -data (or its
 // default, /data) set is enough to find or create a config without anyone
 // having to know the flag exists.
+// containerData is the data directory every image and package of
+// reostream passes or mounts. A var so a test can point it elsewhere.
+var containerData = "/data"
+
+// defaultDataDir is where config.toml lives when -data is not given. In the
+// image, and in any setup that made the folder, that is /data as it always
+// was. A plain binary on a desktop or server usually has no /data and no
+// right to make one, so the claim failed to save there (#57); it gets
+// reostream-data in the folder it was started from instead, absolute so the
+// first-run message says exactly where.
+func defaultDataDir() string {
+	if fi, err := os.Stat(containerData); err == nil && fi.IsDir() {
+		return containerData
+	}
+	if abs, err := filepath.Abs("reostream-data"); err == nil {
+		return abs
+	}
+	return "reostream-data"
+}
+
 func resolveConfigPath(dataDir, override string) string {
 	if override != "" {
 		return override
@@ -648,6 +739,23 @@ func (m multiSink) Connected() {
 	}
 }
 
+// homekitSpeaker passes a stream connection's answer to whether its camera
+// has a speaker on to the HomeKit bridge, which leaves the Home app's talk
+// button off cameras with none (#67).
+type homekitSpeaker struct {
+	camera string
+	hk     **homekit.Manager
+}
+
+func (h homekitSpeaker) Frame(baichuan.Frame) {}
+func (h homekitSpeaker) Connected()           {}
+
+func (h homekitSpeaker) SetSpeaker(has bool) {
+	if m := *h.hk; m != nil {
+		m.Speaker(h.camera, has)
+	}
+}
+
 // cameraTalker opens talk sessions on one camera, looking its address and
 // login up at the moment of talking so a camera edited on the page is
 // reached where it now is.
@@ -676,6 +784,9 @@ func (c cameraTalker) Open(ctx context.Context) (rtsp.TalkSession, error) {
 		return nil, err
 	}
 	sess.SetGain(c.sup.TalkGainDB(c.name))
+	// Live players (the Home app's) play silence while this is open, so
+	// the talker never hears themselves; see talk.Listen.
+	sess.Share(c.name)
 	return sess, nil
 }
 

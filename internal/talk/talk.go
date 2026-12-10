@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/VoltTech21/reostream/internal/adpcm"
@@ -40,6 +41,70 @@ type Session struct {
 	lim     limiter
 	gain    float64 // linear; 0 until SetGain, read as 1
 	closed  bool
+
+	// returns carries the camera's talk return blocks, its microphone and
+	// what its speaker played (baichuan.TalkReturn), for echo cancellation.
+	// read drains the connection for the whole session, which it must: the
+	// camera sends two messages every 64 ms while talk is open, and a
+	// connection nobody reads stops reading altogether once its buffer of
+	// 256 is full, about 8 s in. closeAck is closed when the camera answers
+	// talk close.
+	returns  chan baichuan.TalkReturn
+	closeAck chan struct{}
+	// camera is the name Share was given, for the echo's timing.
+	camera string
+	// voiced is when Write last carried speech, unix nanoseconds: live
+	// players are muted from then until muteHold after (see Share).
+	voiced atomic.Int64
+}
+
+// speechLevel is the RMS at which what Write is given counts as speech,
+// not a room's noise.
+const speechLevel = 1000
+
+// returnBacklog is how many return blocks wait for a slow reader, about 2 s;
+// beyond it the oldest go, since a late block is no use to an echo
+// canceller.
+const returnBacklog = 32
+
+// Returns gives the camera's talk return blocks, in order, until the session
+// closes. A camera whose returns do not parse sends nothing here.
+func (s *Session) Returns() <-chan baichuan.TalkReturn { return s.returns }
+
+func (s *Session) read() { drain(s.conn.Messages(), s.returns, s.closeAck) }
+
+// drain reads a talk connection's messages until they end: return blocks to
+// returns, dropping the oldest when nobody keeps up, and the camera's answer
+// to talk close to closeAck. It closes returns when done.
+func drain(msgs <-chan baichuan.Message, returns chan baichuan.TalkReturn, closeAck chan struct{}) {
+	defer close(returns)
+	acked := false
+	for m := range msgs {
+		switch m.Header.MsgID {
+		case baichuan.MsgIDTalk:
+			r, ok := baichuan.ParseTalkReturn(m.Payload)
+			if !ok {
+				continue
+			}
+			select {
+			case returns <- r:
+			default:
+				select {
+				case <-returns:
+				default:
+				}
+				select {
+				case returns <- r:
+				default:
+				}
+			}
+		case baichuan.MsgIDTalkClose:
+			if !acked {
+				acked = true
+				close(closeAck)
+			}
+		}
+	}
 }
 
 // SetGain sets the talk gain in dB (config talk_gain_db) for what Write
@@ -67,8 +132,13 @@ func Open(ctx context.Context, dial Dialer) (*Session, error) {
 		conn.Close()
 		return nil, fmt.Errorf("talk: camera offered sample rate %d", f.SampleRate)
 	}
-	return &Session{conn: conn, rate: f.SampleRate}, nil
+	s := &Session{conn: conn, rate: f.SampleRate, returns: make(chan baichuan.TalkReturn, returnBacklog), closeAck: make(chan struct{})}
+	go s.read()
+	return s, nil
 }
+
+// Rate is the sample rate the camera agreed to take talk at.
+func (s *Session) Rate() int { return s.rate }
 
 // ErrClosed is Write after Close.
 var ErrClosed = errors.New("talk: session closed")
@@ -85,7 +155,13 @@ func (s *Session) Write(inRate int, pcm []int16) error {
 	if gain == 0 {
 		gain = 1
 	}
+	if rmsOf(pcm) >= speechLevel {
+		s.voiced.Store(time.Now().UnixNano())
+	}
 	pcm = s.lim.apply(pcm, gain, inRate)
+	if s.camera != "" {
+		noteTalker(s.camera, pcm, inRate, time.Now())
+	}
 	s.pending = s.rs.convert(s.pending, pcm, inRate, s.rate)
 	for len(s.pending) >= adpcm.SamplesPerBlock {
 		block := s.enc.EncodeBlock(s.pending[:adpcm.SamplesPerBlock])
@@ -127,30 +203,18 @@ func (s *Session) Close() error {
 	// session with 422 until it rebooted (#18), so wait for the answer,
 	// briefly, before closing.
 	if err := s.conn.RawChannelRequest(baichuan.MsgIDTalkClose); err == nil {
-		waitFor(s.conn.Messages(), baichuan.MsgIDTalkClose, talkCloseWait)
+		t := time.NewTimer(talkCloseWait)
+		select {
+		case <-s.closeAck:
+		case <-t.C:
+		}
+		t.Stop()
 	}
 	return s.conn.Close()
 }
 
 // talkCloseWait bounds the wait for a camera's answer to talk close.
 var talkCloseWait = 2 * time.Second
-
-// waitFor reads msgs until one with id arrives, the channel closes, or d
-// passes, dropping anything else (the camera's own talk audio, keepalives).
-func waitFor(msgs <-chan baichuan.Message, id uint32, d time.Duration) {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	for {
-		select {
-		case m, ok := <-msgs:
-			if !ok || m.Header.MsgID == id {
-				return
-			}
-		case <-t.C:
-			return
-		}
-	}
-}
 
 // limitCeiling is the limiter's ceiling, -1 dBFS.
 var limitCeiling = 32767 * math.Pow(10, -1.0/20)
@@ -188,12 +252,79 @@ func (l *limiter) apply(pcm []int16, gain float64, rate int) []int16 {
 }
 
 // resampler converts between sample rates by linear interpolation, carrying
-// its position across calls so packet boundaries do not click. Speech
-// through a doorbell speaker does not need better than this.
+// its position across calls so packet boundaries do not click. Going down
+// in rate it first low-passes below the new rate's limit: without that,
+// interpolation keeps every third sample of 48 kHz and everything between
+// 8 and 24 kHz, the hiss of an "s", folds back into the camera's band as a
+// whistle (a 10 kHz tone came out at full level as 6 kHz). Firefox ESR 140
+// sends 48 kHz where Chrome resamples to 16 kHz itself (#55); with the
+// filter both reach the camera alike.
 type resampler struct {
 	pos  float64 // position of the next output sample, in input samples, relative to last
 	last int16   // the final sample of the previous call
 	init bool
+
+	lp lowpass
+}
+
+// lowpass is a windowed-sinc FIR, kept with the input it has not finished
+// with so it runs across calls as over one stream.
+type lowpass struct {
+	inRate, outRate int
+	taps            []float64
+	hist            []float64 // the last len(taps)-1 input samples
+}
+
+// lowpassTaps is 16 taps per step of the ratio, plus one: 49 for 48 to
+// 16 kHz, a millisecond of delay, and stopband well below -40 dB.
+func lowpassTaps(inRate, outRate int) []float64 {
+	ratio := int(math.Ceil(float64(inRate) / float64(outRate)))
+	n := 16*ratio + 1
+	// Cut at 90% of the new rate's Nyquist, so speech up to about 7 kHz
+	// at 16 kHz is kept whole.
+	fc := 0.45 * float64(outRate) / float64(inRate)
+	taps := make([]float64, n)
+	m := float64(n-1) / 2
+	var sum float64
+	for i := range taps {
+		x := float64(i) - m
+		v := 2 * fc
+		if x != 0 {
+			v = math.Sin(2*math.Pi*fc*x) / (math.Pi * x)
+		}
+		// Blackman window.
+		w := 0.42 - 0.5*math.Cos(2*math.Pi*float64(i)/float64(n-1)) + 0.08*math.Cos(4*math.Pi*float64(i)/float64(n-1))
+		taps[i] = v * w
+		sum += taps[i]
+	}
+	for i := range taps {
+		taps[i] /= sum
+	}
+	return taps
+}
+
+func (f *lowpass) apply(in []int16, inRate, outRate int) []int16 {
+	if f.taps == nil || f.inRate != inRate || f.outRate != outRate {
+		f.inRate, f.outRate = inRate, outRate
+		f.taps = lowpassTaps(inRate, outRate)
+		f.hist = make([]float64, len(f.taps)-1)
+	}
+	n := len(f.taps)
+	buf := make([]float64, 0, len(f.hist)+len(in))
+	buf = append(buf, f.hist...)
+	for _, v := range in {
+		buf = append(buf, float64(v))
+	}
+	out := make([]int16, len(in))
+	for i := range in {
+		var acc float64
+		for k, t := range f.taps {
+			acc += t * buf[i+n-1-k]
+		}
+		out[i] = int16(max(-32768, min(32767, math.Round(acc))))
+	}
+	copy(f.hist, buf[len(buf)-len(f.hist):])
+	return out
 }
 
 // convert appends in, at inRate, to out at outRate.
@@ -203,6 +334,9 @@ func (r *resampler) convert(out, in []int16, inRate, outRate int) []int16 {
 	}
 	if inRate == outRate || inRate <= 0 {
 		return append(out, in...)
+	}
+	if inRate > outRate {
+		in = r.lp.apply(in, inRate, outRate)
 	}
 	if !r.init {
 		r.last, r.init = in[0], true
@@ -227,4 +361,15 @@ func (r *resampler) convert(out, in []int16, inRate, outRate int) []int16 {
 	r.pos -= float64(n)
 	r.last = in[n-1]
 	return out
+}
+
+func rmsOf(pcm []int16) float64 {
+	if len(pcm) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, x := range pcm {
+		sum += float64(x) * float64(x)
+	}
+	return math.Sqrt(sum / float64(len(pcm)))
 }

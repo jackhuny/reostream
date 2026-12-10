@@ -147,7 +147,7 @@ func snapDialError(cam Camera, err error) (int, string) {
 	case errors.Is(err, errCameraSilent):
 		return http.StatusServiceUnavailable, fmt.Sprintf("%s: %v", cam.Name, err)
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded):
-		if cam.UID != "" {
+		if cam.Sleeps() {
 			return http.StatusGatewayTimeout, fmt.Sprintf("%s did not wake: no answer within %v. A battery camera out of Wi-Fi range or with a flat battery looks like this.", cam.Name, pageDialTimeoutBattery)
 		}
 		return http.StatusGatewayTimeout, fmt.Sprintf("%s did not answer within %v", cam.Name, pageDialTimeout)
@@ -166,4 +166,34 @@ func snapError(cam Camera, stream string, err error) (int, string) {
 		return http.StatusGatewayTimeout, fmt.Sprintf("%s logged in but sent no %s still within %v", cam.Name, stream, snapWait)
 	}
 	return http.StatusBadGateway, fmt.Sprintf("%s: %v", cam.Name, err)
+}
+
+// Snap is the camera's own still for a caller outside the page, HomeKit's
+// tiles (#32): the same snap message, one per camera at a time.
+func (s *Server) Snap(ctx context.Context, name, stream string) ([]byte, error) {
+	cam, err := s.byName(name)
+	if err != nil {
+		return nil, err
+	}
+	lock := snapLock(cam.Name)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conn, err := s.dial(ctx, cam)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	sctx, cancel := context.WithTimeout(ctx, snapWait)
+	defer cancel()
+	img, _, err := baichuan.TakeSnap(sctx, conn, stream)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.HasPrefix(img, jpegMagic) {
+		return nil, fmt.Errorf("%s sent %d bytes for its %s still that are not a JPEG", cam.Name, len(img), stream)
+	}
+	return img, nil
 }

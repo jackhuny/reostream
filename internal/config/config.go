@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -38,6 +39,20 @@ type Camera struct {
 	// TCP port 9000.
 	UID string
 
+	// Battery marks a battery camera reached without a UID: one paired to
+	// a Home Hub or NVR, reached as a channel of it (#43). It sleeps
+	// between viewers and motion like a camera with a UID; without it the
+	// hub would be asked for its streams around the clock and keep it
+	// awake, draining it in days. See Sleeps.
+	Battery bool `toml:"battery"`
+
+	// WakeOnRTSP lets a reader of a battery camera's RTSP presence stream
+	// wake it, as a viewer on reostream's page does: a dashboard opening
+	// it through go2rtc then shows it live. Off by default, and not for a
+	// recorder that reads the stream around the clock, which would keep
+	// the camera awake.
+	WakeOnRTSP bool `toml:"wake_on_rtsp"`
+
 	// RTSP names which of this camera's streams to serve over RTSP. Absent
 	// means none, and every stream still reaches the HTTP output either way.
 	RTSP []string
@@ -55,11 +70,19 @@ type Camera struct {
 	// wakes it for the motion so its presence stream carries it live.
 	MotionTopic string `toml:"motion_topic"`
 
-	// AlwaysOn keeps a battery camera (one with a UID) streaming around the
+	// AlwaysOn keeps a battery camera (see Sleeps) streaming around the
 	// clock, like a wired camera, instead of sleeping between viewers and
 	// motion. Only for a battery camera on constant power: on its battery
 	// it drains in days. Off by default.
 	AlwaysOn bool `toml:"always_on"`
+
+	// MotionWake set to false stops reostream watching a battery camera
+	// for its sensor's wakes: no searches, no live motion, and its main
+	// stream is never woken for motion. For a camera whose sensor wakes
+	// it far more often than anything happens (#48: every 1 to 3 minutes
+	// on an Argus PT Ultra in a field, with nothing recorded), where even
+	// the paused waking costs too much battery. On when left out.
+	MotionWake *bool `toml:"motion_wake"`
 
 	// Rotate turns this camera's picture: 90, 180 or 270 degrees
 	// anticlockwise, in reostream's own player and written into the H.265
@@ -77,6 +100,27 @@ type Camera struct {
 	// whatever it is set to. A tester found full scale overdrove an E1
 	// Zoom's speaker and -12 dB was clear and plenty loud.
 	TalkGainDB int `toml:"talk_gain_db"`
+
+	// RecordTalk saves the camera's sub stream, picture and sound, while
+	// someone talks through it from the page and for a few seconds after,
+	// to its Recordings (#55). The camera's own microphone hears its
+	// speaker, so the clip has both sides. Off unless set: it records a
+	// conversation.
+	RecordTalk bool `toml:"record_talk"`
+
+	// HomeKitMain sends the main stream to the Home app's live view
+	// before the sub stream: sharper, at several times the bitrate, which
+	// a phone watching from away through a home hub may not keep up with.
+	// HomeKit plays only H.264, so an H.265 main stream still falls back
+	// to the sub stream.
+	HomeKitMain bool `toml:"homekit_main"`
+
+	// OneConnection runs all of the camera's streams over a single
+	// connection to it, the way an NVR's are, for a camera whose firmware
+	// allows only one at a time (#44: a D800 V2 on 3.1 reset every second
+	// login). Adding such a camera from the page sets it. Two cameras
+	// tested on 11-30 served main and sub at full rate on one connection.
+	OneConnection bool `toml:"one_connection"`
 }
 
 func (cam Camera) inputStream(st string) string {
@@ -88,6 +132,15 @@ func (cam Camera) inputStream(st string) string {
 	}
 	return st
 }
+
+// Sleeps reports whether c is a battery camera, one that sleeps between
+// viewers and so is only ever woken on demand: it has a UID, or it is
+// marked battery (one behind a Home Hub or NVR).
+func (c Camera) Sleeps() bool { return c.UID != "" || c.Battery }
+
+// WakesForMotion says whether a battery camera's sensor wakes are watched
+// and wake its stream: motion_wake, on when left out.
+func (c Camera) WakesForMotion() bool { return c.MotionWake == nil || *c.MotionWake }
 
 // RTSPConfig configures the RTSP listener. Its absence turns RTSP off
 // entirely, which is the default: HTTP MPEG-TS is what this daemon has
@@ -140,7 +193,40 @@ type Config struct {
 	FTP     *FTPConfig     `toml:"ftp"`
 	Events  *EventsConfig  `toml:"events"`
 	Clock   *ClockConfig   `toml:"clock"`
+	HomeKit *HomeKitConfig `toml:"homekit"`
 	Cameras []Camera       `toml:"camera"`
+}
+
+// HomeKitConfig puts the cameras in Apple's Home app (#32). The section
+// being there turns it on.
+type HomeKitConfig struct {
+	// Name is the bridge's name in the Home app; "reostream" when empty.
+	Name string
+	// Port is the HomeKit server's TCP port; 51827 when 0.
+	Port int
+	// Pin is the 8 digit setup code. Empty has reostream make one and
+	// keep it with the pairing keys.
+	Pin string
+}
+
+// homeKitWeakPins are the setup codes the HomeKit spec forbids.
+var homeKitWeakPins = map[string]bool{
+	"00000000": true, "11111111": true, "22222222": true, "33333333": true,
+	"44444444": true, "55555555": true, "66666666": true, "77777777": true,
+	"88888888": true, "99999999": true, "12345678": true, "87654321": true,
+}
+
+// ValidHomeKitPin reports whether pin is a setup code HomeKit accepts.
+func ValidHomeKitPin(pin string) bool {
+	if len(pin) != 8 || homeKitWeakPins[pin] {
+		return false
+	}
+	for _, r := range pin {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // ClockConfig keeps the cameras' clocks right.
@@ -170,7 +256,15 @@ type EventsConfig struct {
 	// discovery, so it appears there as a device with its sensors. It
 	// needs MQTT set.
 	HADiscovery bool `toml:"ha_discovery"`
+	// UpdateCheck, on when left out, has discovery also announce reostream
+	// itself with an update entity fed from GitHub's latest release (#39).
+	// The release read is the only call reostream makes to the internet;
+	// false keeps it from making it.
+	UpdateCheck *bool `toml:"update_check"`
 }
+
+// ChecksForUpdates reports update_check: on unless set false.
+func (e EventsConfig) ChecksForUpdates() bool { return e.UpdateCheck == nil || *e.UpdateCheck }
 
 // FTPConfig is the clip receiver: cameras upload each recording here over
 // FTP, logging in with their own camera name and this password. Absent, no
@@ -385,6 +479,15 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if h := c.HomeKit; h != nil {
+		if h.Pin != "" && !ValidHomeKitPin(strings.ReplaceAll(h.Pin, "-", "")) {
+			return fmt.Errorf("homekit: pin must be 8 digits, and not one HomeKit refuses such as 12345678 or all one digit")
+		}
+		if h.Port < 0 || h.Port > 65535 {
+			return fmt.Errorf("homekit: port %d is not a port", h.Port)
+		}
+	}
+
 	// An empty Cameras list is deliberately not rejected here: the loop
 	// below simply does not run, and Validate returns nil. A fresh install
 	// has no cameras configured yet and must still start, serve its setup
@@ -419,8 +522,23 @@ func (c *Config) Validate() error {
 		if g := cam.TalkGainDB; g < -12 || g > 12 || g%3 != 0 {
 			return fmt.Errorf("camera %q: talk_gain_db is %d; use -12 to 12 in steps of 3", cam.Name, g)
 		}
-		if cam.AlwaysOn && cam.UID == "" {
-			return fmt.Errorf("camera %q: always_on is for a battery camera, one with a uid", cam.Name)
+		if cam.OneConnection && (cam.Sleeps() || cam.Channel != 0) {
+			return fmt.Errorf("camera %q: one_connection is for a camera on its own; a battery camera or one behind a recorder is handled already", cam.Name)
+		}
+		if cam.OneConnection && (slices.Contains(cam.Streams, "zoom") || slices.Contains(cam.Streams, "zoom_sub")) {
+			// A camera's own zoom lens is asked for the way a camera is,
+			// not the way a recorder's is, which a shared connection would
+			// do; no camera that needs one_connection has had a zoom lens.
+			return fmt.Errorf("camera %q: one_connection does not serve a zoom lens yet; leave zoom and zoom_sub out of streams", cam.Name)
+		}
+		if cam.AlwaysOn && !cam.Sleeps() {
+			return fmt.Errorf("camera %q: always_on is for a battery camera, one with a uid or battery = true", cam.Name)
+		}
+		if cam.MotionWake != nil && !cam.Sleeps() {
+			return fmt.Errorf("camera %q: motion_wake is for a battery camera, one with a uid or battery = true", cam.Name)
+		}
+		if cam.WakeOnRTSP && !cam.Sleeps() {
+			return fmt.Errorf("camera %q: wake_on_rtsp is for a battery camera, one with a uid or battery = true", cam.Name)
 		}
 		if cam.NVRTelephoto && (cam.NVRZoomPin == "" || cam.UID != "") {
 			return fmt.Errorf("camera %q: nvr_telephoto needs a wired recorder and its TLS pin", cam.Name)
@@ -441,11 +559,11 @@ func (c *Config) Validate() error {
 
 		// A battery camera may list no streams: reostream then only reaches
 		// it on demand (settings, recordings) and never holds it awake.
-		if len(cam.Streams) == 0 && cam.UID == "" {
+		if len(cam.Streams) == 0 && !cam.Sleeps() {
 			return fmt.Errorf("camera %q has no streams", cam.Name)
 		}
 		seenStreams := make(map[string]bool, len(cam.Streams))
-		if len(cam.Streams) == 0 && cam.UID != "" {
+		if len(cam.Streams) == 0 && cam.Sleeps() {
 			// What a battery camera that lists none runs, on demand.
 			seenStreams["sub"], seenStreams["main"] = true, true
 		}

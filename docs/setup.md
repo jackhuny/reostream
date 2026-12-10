@@ -24,7 +24,9 @@ chmod +x reostream
 ./reostream -data ./reostream-data
 ```
 
-It prints the same claim token the container does. No runtime dependencies.
+It prints the same claim token the container does. No runtime dependencies. The config
+and pictures go in `-data`; without it, reostream uses `/data` if that folder exists (as
+in the container) and otherwise `reostream-data` in the folder it was started from.
 
 ### Mac
 
@@ -60,6 +62,12 @@ The setup page's battery camera search does not reach your network from inside D
 Desktop, so add battery cameras by address. Wired cameras need none of this. Tested
 2026-11-02 with Docker Desktop 29.3 on macOS 26.4.
 
+A firewall on the host (ufw, firewalld) gets in the way of battery cameras the same way:
+the camera answers on a UDP port reostream asks for, not the one the request went out from,
+so the firewall sees an unrelated packet and drops it, and the camera never connects
+("the camera did not answer in time"). Give reostream a fixed port with
+`REOSTREAM_BATTERY_UDP_PORT=41000` and allow it, for example `sudo ufw allow 41000/udp`.
+
 ### systemd
 
 Copy the binary to `/usr/local/bin`, create a `reostream` user, and install
@@ -76,7 +84,8 @@ real network, so:
 
 - the setup page finds wired cameras by scanning for port 9000, and battery cameras by
   their UDP search, which only reaches the local network;
-- cameras can upload clips to its FTP receiver (ports 2121-2131).
+- cameras can upload clips to its FTP receiver (ports 2121-2131);
+- the Home app finds the HomeKit bridge over mDNS, which does not cross a bridge network.
 
 On bridge networking, map 8560, 8561, 8562 and 2121-2131, and add cameras by address if
 the search does not find them.
@@ -103,6 +112,11 @@ Parameters), the user that owns appdata on Unraid, so the folder needs no setup.
 template installed before v0.2.4 lacks that line: add `--user 99:100` under Advanced
 View > Extra Parameters, or the claim cannot save its config.
 
+Keep **Data** under `/mnt/user` (the default is `/mnt/user/appdata/reostream`). Any other
+path that is not on the array or a pool is in Unraid's memory: Docker makes it as an empty
+folder owned by root, and it is gone at the next reboot, so reostream asks to be claimed
+again. reostream says so in its log and on the claim page when Data is in memory.
+
 To add the template by hand instead, in the Unraid terminal:
 
 ```
@@ -115,9 +129,10 @@ The claim token is in the container's log (Docker tab, click the icon, Logs).
 
 ### Home Assistant
 
-Home Assistant OS and Supervised installs run reostream as an add-on, and its page opens
-in Home Assistant's sidebar. In **Settings > Add-ons > Add-on Store**, open the menu at the
-top right, choose **Repositories**, and add
+Home Assistant OS and Supervised installs run reostream as an app (an add-on before
+Home Assistant 2026.2), and its page opens in Home Assistant's sidebar. In **Settings >
+Apps**, choose **Install app** to open the **App store** (before 2026.2: **Settings >
+Add-ons > Add-on Store**), open the menu at the top right, choose **Repositories**, and add
 `https://github.com/VoltTech21/reostream-homeassistant`. Then install **reostream** from the
 store and start it.
 
@@ -242,8 +257,11 @@ streams = ["main", "sub"]
 ```
 
 Channels are added by hand in the config for now; the Setup page does not ask for one.
-Every stream works through the recorder (main, sub, extern, and a TrackMix's zoom), and so
-does the camera's settings page: each setting is read and written on that camera's channel.
+Every stream works through the recorder (main, sub, extern, and a dual-lens camera's zoom).
+For `zoom_sub`, reostream asks the recorder for the second lens's Fluent stream, as the
+Reolink app does on an RLN36. A recorder that sends nothing for it within 30 seconds is
+remembered until reostream restarts, and `zoom_sub` then shows the same picture as `zoom`. The camera's settings page works too: each setting is read and written on that
+camera's channel.
 The pages that set the whole device (date and time, network ports) are refused for a
 channel camera, because behind a recorder they would change the recorder itself. Tested on
 an RLN8-410 with a TrackMix PoE.
@@ -286,6 +304,27 @@ turn that switch off. To recover a camera it has already taken, either add the c
 through the NVR (its address and channel, as above, with the NVR's login), add it back to
 the NVR and use the NVR's own camera settings to set a password you choose, or factory reset
 the camera and set it up again with the NVR's switch off.
+
+### A camera that allows one connection
+
+Some cameras allow only one connection at a time: a D800 V2 on firmware 3.1 resets every
+login after the first (#44). reostream normally opens one connection per stream, so such a
+camera gets main and nothing else. With `one_connection = true` in its block, all of its
+streams share one connection, the way a recorder's do. Adding the camera from the Setup page
+notices this and sets it when main and sub both work that way.
+
+```toml
+[[camera]]
+name = "d800"
+# ...
+streams = ["main", "sub"]
+one_connection = true
+```
+
+While the camera streams, its one connection is taken, so anything that opens a connection
+of its own still can't reach it: its settings pages, two-way audio, alerts and its SD card
+recordings. A battery camera or one behind a recorder doesn't need this setting, and a
+camera's zoom lens isn't served over a shared connection yet.
 
 ## Control page
 
@@ -359,6 +398,28 @@ streams that camera does serve and how to turn the missing one on. A stream that
 has had no video from the camera yet (both main slots in use elsewhere, say) is listed with
 "(no video yet)", and asking for it says so instead.
 
+### Sound for browsers (Opus)
+
+Browsers' live view (WebRTC, which go2rtc and Frigate use) plays Opus, not the AAC the cameras
+send. For each camera with its main or sub stream on RTSP, reostream also serves
+`rtsp://<host>:8561/<camera>_opus`: the camera's sound alone, as Opus. Add it to the camera's
+go2rtc stream beside the video:
+
+```yaml
+go2rtc:
+  streams:
+    driveway:
+      - rtsp://reostream:8561/driveway
+      - rtsp://reostream:8561/driveway_opus
+```
+
+go2rtc connects to it only when a viewer needs Opus, and reostream encodes only while someone
+reads it, about 2% of a desktop core or 6% of a Raspberry Pi 4 core per camera. It replaces
+the `ffmpeg:driveway#audio=opus` line, which ran an ffmpeg process per camera for the same job,
+and unlike that line it keeps the talker's own voice out of the live view while they talk
+through the camera (see Two-way audio). The streams Frigate records are unchanged. Behind an `[rtsp]` login, give go2rtc the login in
+this URL too.
+
 ### A login for the streams
 
 By default anyone who can reach ports 8560 and 8561 can watch. To ask for a login, add one
@@ -407,12 +468,40 @@ extension ONVIF defines for two-way audio), so Frigate's talk button works throu
 with no extra config: no third stream, and nothing in Frigate's `onvif:` section, which is
 for PTZ and autotracking and unrelated to this. Talk needs Frigate's WebRTC live view, as
 it does for any camera. Only clients that ask for a back channel see it; ffmpeg and other
-players get the same streams as before.
+players get the same streams as before. A browser sends its microphone as Opus, wideband,
+and reostream plays it at the camera's own 16 kHz talk rate, the same as the Reolink app
+sends; a client that cannot send Opus falls back to G.711, at telephone quality.
 
-reostream checks the camera's own hardware report before offering it. A camera without
-a speaker never gets a back channel, because one that is sent a talk session anyway
-breaks talk until it reboots. Speech is sent to the camera over its own connection,
-opened when audio starts and closed a few seconds after it stops.
+reostream checks the camera's own hardware report before offering it. A camera without a
+speaker never gets a back channel, because one that is sent a talk session anyway breaks
+talk until it reboots. Behind an NVR or Home Hub the report is the camera's channel on the
+recorder: the recorder says no speaker for itself, but yes for each channel whose camera
+has one, and talk goes through the recorder to that camera. Speech is sent to the camera
+over its own connection, opened when audio starts and closed a few seconds after it stops.
+
+The camera's microphone hears its own speaker, so the talker's voice comes back in the
+camera's sound about a second later. Live views keep it out. While a talk session is open,
+the camera sends a copy of its microphone alongside what its speaker is playing, and
+`<camera>_opus` (the sound go2rtc gives Frigate's WebRTC live view) and the Home app play
+that copy instead of the stream's sound, silenced from where the speaker starts until its
+echo has died away in the room (a few tens of milliseconds outdoors, a few hundred in an
+echoey room). The talker never hears themselves, and the person at the camera is heard
+between their sentences. A camera that sends no such copy gets the stream's sound muted
+over the echo instead. reostream's own camera page does the same: while its Talk button is
+in use, the page plays the camera's microphone with the echo cut out in place of the
+stream's sound, and keeps the camera's talk session open until the page is left, so a
+second press starts at once.
+
+The streams Frigate records keep both sides, as the camera's own recordings do. Frigate's
+live view gets the echo kept out only through the `_opus` line (see Sound for browsers);
+with the older `ffmpeg:<camera>#audio=opus` line, go2rtc makes its own Opus from the
+recorded stream and the talker still hears themselves.
+
+During talk the camera's sound comes from its raw microphone, before the camera's own
+level control, so it can sound louder than the stream until talk ends. A camera also
+pauses its stream's sound for under a second when a talk session opens and when it
+closes; the copy played during talk does not, and the Home app keeps the pauses out of a
+conversation by holding its talk session open until 20 s after the last word.
 
 Talk gain turns speech up or down before it reaches the speaker, for the page's hold to
 talk and the back channel alike: -12 to +12 dB in steps of 3, set on the camera's Settings >
@@ -426,6 +515,18 @@ name = "porch"
 # ...
 talk_gain_db = -12
 ```
+
+Save talk to Recordings, on the same Audio page or `record_talk = true` in the block, keeps
+a copy of each conversation held from the page's Talk button. From the first press until 30
+seconds after the last word, reostream saves the camera's sub stream, picture and sound, and
+it shows in the camera's Recordings as a Talk clip. Pressing again inside those 30 seconds
+keeps the same clip going, so a back-and-forth is one clip, up to 10 minutes. The camera's own microphone hears its speaker, so
+both sides are in it (checked on two cameras with speakers; a camera that cancels its own
+speaker would keep only the far side). Recording starts at the stream's
+next keyframe, so the first second or two can be missed. Clips are kept in the data folder
+under `talk/<camera>/`; nothing deletes them. It is off unless turned on, since it records
+a conversation: check that's allowed where the camera is. Talk through a recorder's RTSP
+back channel (Frigate's talk button) is not saved.
 
 ## Frames feed
 
@@ -501,6 +602,92 @@ reostream's MQTT connection is up (`<prefix>/status`, online or offline, with a 
 Removing a camera, or turning discovery off, removes its entities, as long as the broker
 is still set.
 
+reostream also appears as a device of its own with an update entity, so a new release shows
+under Settings > Updates in Home Assistant with the start of its notes and a link. It reports
+versions only; update reostream the way you installed it. To know the latest version it reads
+GitHub's latest release four times a day, the only call reostream makes to the internet.
+`update_check = false` under `[events]` (or unticking **Show new reostream versions in Home
+Assistant**) stops that; the entity then shows only the installed version.
+
+## Apple Home (HomeKit)
+
+reostream can put the cameras in Apple's Home app itself, with no Homebridge or go2rtc in
+between. Turn it on under Settings > HomeKit, or in the config:
+
+```toml
+[homekit]
+name = "reostream"   # the bridge's name in the Home app
+# port = 51827       # TCP; the default
+# pin = "123-45-678" # the setup code; reostream makes one if this is not set
+```
+
+The cameras appear as one bridge, so the Home app pairs once for all of them. Settings >
+HomeKit shows a QR code: in the Home app, tap **+**, then **Add Accessory**, and scan it.
+Or tap **More options**, choose the bridge, and type the code shown beside the QR code. The
+Home app warns that the bridge is not certified; choose **Add Anyway**. Anyone you share
+the home with sees the cameras too.
+
+Each camera has:
+
+- live video and sound from its sub stream (its main stream if it runs no sub). The
+  video is passed through as the camera sends it: the Home app asks for a size and
+  bitrate, and the sub stream goes as it is, which is what a phone screen needs and stays
+  smooth when you watch from away through a home hub. For a sharper picture, tick the
+  camera under **Live view** on Settings > HomeKit (`homekit_main = true` in its
+  `[[camera]]` block) and it sends its main stream instead, at several times the bitrate;
+  an H.265 main stream still falls back to the sub stream. The sound is turned into Opus,
+  which HomeKit needs, inside reostream.
+- the tile's picture, the camera's own snapshot.
+- a doorbell, for a Reolink doorbell: a press rings in the Home app, with a notification
+  carrying the camera's picture and a chime on HomePods. Nothing says which cameras are
+  doorbells until one is pressed, so the first press makes it one, and the log asks you
+  to remove the bridge in the Home app and add it again; every press after that rings.
+- talk: hold the microphone button in the Home app's full-screen view, and your voice
+  comes out of the camera's speaker, as with the page's Talk button. Only cameras that
+  report a speaker get the button; one not heard from yet has it until it connects, and if
+  the Home app still shows it on a camera without a speaker, remove the bridge in the Home
+  app and add it again. While anyone
+  talks through the camera, the Home app fades the camera's sound out, so you do not hear
+  yourself come back from its microphone, and fades it back in about a second after your
+  last word. The streams a recorder reads keep both sides.
+- a motion sensor, on while the camera reports motion or any object (person, vehicle,
+  animal). It is on the camera itself, so the Home app's motion notifications carry the
+  camera's picture: turn them on in the camera's settings in the Home app. A camera on its
+  own address feeds it with its own alerts, no MQTT needed; one behind an NVR or Home Hub
+  gets one only with a `motion_topic`.
+
+Limits:
+
+- **Same network.** Phones find the bridge over mDNS, which does not cross routers or
+  Docker's bridge network. Run reostream with host networking (the Home Assistant app
+  already does). A firewall on the host has to let in TCP 51827 and mDNS (UDP 5353).
+- **Away from home** needs a Home hub (an Apple TV or HomePod) in the home, as for any
+  HomeKit camera.
+- **H.264 only.** HomeKit plays nothing else. A camera whose sub stream is H.265 sends its
+  main stream instead, when that one is H.264. With both H.265, live view ends at once,
+  with the reason in the log; set its sub stream to H.264 in the camera's Encoding
+  settings.
+- **Sound and talk** need the bridge added after v0.2.14. A Home app that added the
+  cameras under v0.2.14 keeps the setup it saw then: no talk button, and it asks for a kind
+  of sound reostream does not make, which the log says. Remove the bridge in the Home app
+  and add it again (Settings > HomeKit shows the code).
+- **No recording** to iCloud (HomeKit Secure Video).
+- **Battery cameras are left out,** so the Home app never wakes them.
+- **Cameras behind an NVR or Home Hub** have video and pictures, but no motion sensor
+  unless they have a `motion_topic`: reostream has no alert connection of its own for
+  them.
+
+Pairing keys and pairings are kept in `homekit/` beside `config.toml`; keep it with the
+rest of the data directory, or the Home app has to pair again.
+
+### Starting over
+
+**Reset pairing** under Settings > HomeKit forgets every paired Home app and gives the
+bridge a new identity. Use it when the home was deleted, or the bridge shows **No
+Response** and will not come back. Remove the old bridge in the Home app (its settings,
+**Remove Bridge**), then add it again with the same code. Rooms and names are set up again
+there.
+
 ## Battery cameras
 
 A battery camera (Argus and similar) keeps its TCP ports closed and is reached over UDP by
@@ -523,6 +710,10 @@ password = "$BACKYARD_PW"
 - Motion: live, with nothing to set up. When the camera wakes for motion, reostream wakes
   its stream within about a second, so the presence stream carries the motion live, and
   reports it (`reostream/<camera>/motion` on MQTT). See [Motion](#motion) below.
+- What it saw: once the camera has saved its clip of the motion to its card, reostream reads
+  the clip's tags and sends them as `person`, `vehicle` or `animal` (and to Frigate as its
+  labels), about half a minute after the motion. That is one short session with the
+  camera just after it finishes recording. A camera with no card sends motion only.
 - Its streams stay on demand whatever `streams` lists. Only `always_on` (below) keeps it
   awake, and only on one with constant power.
 
@@ -530,8 +721,9 @@ password = "$BACKYARD_PW"
 
 `rtsp://host:8561/<camera>` is a battery camera's presence stream: its last picture once a
 second, each motion clip played in as it arrives, and live video while someone watches it
-on the control page or while the camera sees motion. It never wakes the camera, so a recorder can hold it open around the
-clock. Point Frigate at it with detection off, and add `-fpsprobesize 0` to the input:
+on the control page or while the camera sees motion. Its sound is the camera's own while
+it is awake, a clip's while one plays, and silence otherwise. It never wakes the camera, so a
+recorder can hold it open around the clock. Point Frigate at it with detection off, and add `-fpsprobesize 0` to the input:
 at one frame a second, ffmpeg otherwise spends 20 seconds measuring the frame rate before
 it outputs anything, Frigate gives up at 20 seconds, and the camera never records.
 
@@ -573,6 +765,14 @@ Reolink app, or another reostream showing it, is not motion: reostream logs that
 client connected. Its own sessions (a viewer, the camera page) are not motion either. Motion
 that happens while any client is connected cannot be seen this way.
 
+Some cameras' sensors wake them far more often than anything happens: wind in a field, the
+sun on a hot surface. The camera then records nothing, but each wake used to keep it awake
+for us for 30 seconds more. So after 3 wakes in 10 minutes reostream stops waking the stream
+for motion for 15 minutes, longer (up to an hour) if the wakes go on straight after, and logs
+when it stops and starts again. The camera's own recording carries on either way. To stop
+watching a camera's wakes for good, add `motion_wake = false` to it; motion from
+`motion_topic` still works.
+
 To keep the clips themselves, turn on **Auto-save motion clips** on the camera's page. The
 camera then uploads each motion clip to reostream, which saves it on your disk and plays it
 into the presence stream. A clip arrives some seconds after the motion starts, once the
@@ -581,17 +781,63 @@ camera has finished recording it.
 #### Always on (constant power only)
 
 A battery camera on constant power (a plug-in adapter, not solar) can stream around the
-clock like a wired camera. Add `always_on = true` to it: reostream keeps it awake with nobody
-watching and no 5-minute limit, so the presence stream is live all the time.
+clock like a wired camera. Tick **on a power adapter: stream all the time** in its Power row
+on Settings > Cameras, or add `always_on = true` to it: reostream keeps it awake with nobody
+watching and no 5-minute limit. Its streams are then served like a wired camera's: every
+stream in its `rtsp` list over RTSP (`/backyard`, `/backyard_sub`) and its `.ts` links, so
+Frigate can record main and detect on sub.
 
 ```toml
 [[camera]]
 name = "backyard"
 uid = "9527000N031XXXXX"
 always_on = true
+streams = ["main", "sub"]
+rtsp = ["main", "sub"]
 ```
 
 Off by default. On a battery, even with solar, it drains the camera in days.
+
+#### Waking it from Home Assistant (`wake_on_rtsp`)
+
+The presence stream never wakes the camera, so a dashboard showing it through go2rtc shows
+the last picture. Add `wake_on_rtsp = true` and a reader of the presence stream wakes the
+camera like a viewer on the control page: go2rtc opens the stream only while someone is
+looking, so the camera wakes when the dashboard shows it and sleeps 10 seconds after it
+closes. The last picture shows right away while the camera wakes. The 5-minute limit still
+applies; a reader still there wakes it again.
+
+```toml
+[[camera]]
+name = "backyard"
+uid = "9527000N031XXXXX"
+wake_on_rtsp = true
+```
+
+Not with a recorder reading the stream around the clock (Frigate recording it, for one):
+the camera would never sleep.
+
+### Battery cameras behind a Home Hub or NVR
+
+A battery camera paired to a Reolink Home Hub or NVR is reached as a channel of the hub,
+with the hub's address and no UID, so reostream cannot tell it from a wired camera. Mark it
+`battery = true`, or tick **Battery: sleeps until watched** for it under Settings > Camera
+list. Without it, every stream it lists is held open through the hub around the clock and
+the hub keeps the camera awake, which drains it in days.
+
+```toml
+[[camera]]
+name = "doorbell"
+address = "192.0.2.30"   # the Home Hub
+channel = 1
+battery = true
+rtsp = ["main"]
+```
+
+It then behaves like a battery camera with a UID: on demand, the presence stream over
+RTSP, `always_on` and `wake_on_rtsp` if wanted. Two differences: live motion from the
+camera's search does not reach it through the hub, so its motion comes from a
+`motion_topic`, and its battery level is not read.
 
 #### A battery camera that will not add
 

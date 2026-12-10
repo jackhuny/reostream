@@ -3,6 +3,7 @@ package baichuan
 import (
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 )
@@ -27,6 +28,27 @@ import (
 // it: a TrackMix's main and zoom streams behind an NVR are the same
 // channel 1 main stream, and are fetched once.
 //
+// Once a preview has had one message carrying its own request's counter
+// byte, so the device is known to echo it, a message is handed on only if
+// it carries that counter. A recorder can send a preview that
+// no reader asked for, or no longer does: behind an RLN8-410 (#49) a
+// camera that dropped and came back had its sub stream's readers handed
+// its main stream as well, at once, in the same channel and stream bytes.
+// Matching the channel and stream alone let that through. The echo is
+// proven on cameras (testdata/stream_s2c.bin); a device that does not echo
+// it never matches, and is read by channel and stream alone as before.
+//
+// The recorder can also get stuck serving a stream's old requests and not
+// its current one (#62, an RLN8-410): while a channel was dark, each retry
+// left a request there; when the channel came back the recorder served
+// those, and answered the current request with its status reply only.
+// Every frame was another request's, and stopping and asking again did
+// not change that, so the channel stayed dark for three hours until a
+// restart opened a new connection. When a preview has had no media of its
+// own for strayReset while its channel and stream arrive for other
+// requests, the connection is closed, which ends every reader on it, and
+// they start again on a new one, as a restart would.
+//
 // Shared pings the connection itself; a reader's own Ping does nothing.
 type Shared struct {
 	conn *Conn
@@ -37,8 +59,11 @@ type Shared struct {
 	mu       sync.Mutex
 	previews map[previewKey]*preview
 	handle   int
-	closed   bool
-	err      error
+	// strays are the offsets of previews nobody here asked for that have
+	// been logged, so each is logged once.
+	strays map[uint32]bool
+	closed bool
+	err    error
 
 	done chan struct{}
 
@@ -53,14 +78,24 @@ type previewKey struct{ channel, stream byte }
 
 type preview struct {
 	channel, handle int
-	stream          string
-	readers         map[*Sub]bool
+	// counter is the counter byte of the request that started it, and
+	// echoed whether a message carrying it has arrived.
+	counter byte
+	echoed  bool
+	// fed is when the preview was asked for or last had media of its
+	// own, whichever is later.
+	fed     time.Time
+	stream  string
+	readers map[*Sub]bool
 	// info is the stream's last info packet. The recorder sends one when
 	// a preview starts and not again, and it carries the picture size
 	// that a sink configures a decoder with, so a reader that joins a
 	// preview already running is handed this one first.
 	info *Message
 }
+
+// maxStrays bounds how many stray previews one connection logs.
+const maxStrays = 64
 
 // sharedQueue is each reader's buffer, the same depth Conn gives its one
 // reader.
@@ -72,6 +107,21 @@ const sharedQueue = 256
 // other camera on the recorder with it. A healthy reader drains a full
 // buffer in milliseconds; a var so a test can shorten it.
 var stallTimeout = 2 * time.Second
+
+// strayReset is how long a preview may go without media of its own while
+// the recorder sends its channel and stream for other requests, before the
+// connection is dropped and opened again (#62). A var so a test can
+// shorten it.
+var strayReset = 10 * time.Second
+
+// staleRejoin is how long a preview may go without media of its own before
+// a reader joining it asks the recorder for it again, for every reader on
+// it (#31). Each reader's media watchdog fails and retries on its own
+// clock, so with several on one preview (extern, zoom and zoom_sub are one
+// preview behind a recorder) one of them is always holding it, and a
+// request the recorder will never serve was otherwise never replaced. A var
+// so a test can shorten it.
+var staleRejoin = 10 * time.Second
 
 // sharedPingInterval matches the cadence a stream pings its own connection
 // at (internal/stream's pingInterval).
@@ -94,6 +144,7 @@ func NewShared(conn *Conn, sup Support, supErr error) *Shared {
 		sup:      sup,
 		supErr:   supErr,
 		previews: map[previewKey]*preview{},
+		strays:   map[uint32]bool{},
 		done:     make(chan struct{}),
 	}
 	go s.demux()
@@ -146,12 +197,19 @@ func (s *Shared) Subscribe(channel int, stream string) (*Sub, error) {
 		// stop message names the one its start used.
 		s.handle++
 		p = &preview{channel: channel, handle: s.handle, stream: stream, readers: map[*Sub]bool{}}
-		if err := s.conn.StartVideoOn(channel, p.handle, stream); err != nil {
+		counter, err := s.conn.startVideoOn(channel, p.handle, stream)
+		if err != nil {
 			return nil, fmt.Errorf("baichuan: start channel %d %s: %w", channel, stream, err)
 		}
+		p.counter = counter
+		p.fed = time.Now()
 		s.previews[key] = p
 		// The first reader sees the preview from its first message.
 		sub.synced = true
+	} else if time.Since(p.fed) >= staleRejoin {
+		if err := s.reask(p); err != nil {
+			return nil, err
+		}
 	} else if p.info != nil {
 		// The buffer is new and empty, and demux cannot see this reader
 		// until the lock is released, so this cannot block.
@@ -159,6 +217,24 @@ func (s *Shared) Subscribe(channel int, stream string) (*Sub, error) {
 	}
 	p.readers[sub] = true
 	return sub, nil
+}
+
+// reask stops p's request and asks for the stream again under a new handle,
+// keeping its readers, who each wait for the new request's first keyframe.
+// The caller holds s.mu.
+func (s *Shared) reask(p *preview) error {
+	log.Printf("baichuan: nothing for channel %d %s in %s; asking the recorder for it again", p.channel, p.stream, staleRejoin)
+	_ = s.conn.StopVideoOn(p.channel, p.handle, p.stream)
+	s.handle++
+	counter, err := s.conn.startVideoOn(p.channel, s.handle, p.stream)
+	if err != nil {
+		return fmt.Errorf("baichuan: start channel %d %s: %w", p.channel, p.stream, err)
+	}
+	p.handle, p.counter, p.echoed, p.fed, p.info = s.handle, counter, false, time.Now(), nil
+	for r := range p.readers {
+		r.synced = false
+	}
+	return nil
 }
 
 // unsubscribe removes sub, stopping its stream if nobody else reads it.
@@ -249,25 +325,56 @@ func (s *Shared) demux() {
 			s.mu.Unlock()
 			continue
 		}
+		if counter := byte(m.Header.EncOffset >> 16); counter == p.counter {
+			p.echoed = true
+		} else if p.echoed {
+			// Not this preview's request: see the type's comment.
+			off := m.Header.EncOffset &^ 0xff000000
+			if !s.strays[off] && len(s.strays) < maxStrays {
+				s.strays[off] = true
+				log.Printf("baichuan: the recorder is sending channel %d %s for a request that is not this stream's (counter %d, ours %d); ignoring it",
+					p.channel, p.stream, counter, p.counter)
+			}
+			stuck := len(m.Payload) > 0 && !s.closed && time.Since(p.fed) >= strayReset
+			if stuck {
+				log.Printf("baichuan: nothing for channel %d %s's own request in %s while the recorder sends it for others; opening a new connection to the recorder",
+					p.channel, p.stream, strayReset)
+			}
+			s.mu.Unlock()
+			if stuck {
+				// demux then sees the connection end, and ends every
+				// reader on it.
+				_ = s.Close()
+			}
+			continue
+		}
+		if len(m.Payload) > 0 {
+			p.fed = time.Now()
+		}
 		isInfo := m.StartsPacket && (match(m.Payload, magicInfoV1) || match(m.Payload, magicInfoV2))
 		if isInfo {
 			mm := m
 			p.info = &mm
 		}
-		keyframe := m.StartsPacket && match(m.Payload, magicIFrame)
 		var to []*Sub
 		for r := range p.readers {
 			switch {
 			case r.synced:
 			case len(m.Payload) == 0 || isInfo:
 				// A status reply, or the picture size: a reader still
-				// waiting for a keyframe wants both.
-			case keyframe:
+				// waiting to start wants both.
+			case m.StartsPacket:
+				// A reader that joined partway through a packet starts
+				// at the next one, and its own depacketizer skips to a
+				// keyframe. Waiting here for a message that opens with
+				// one never ends on a device that packs packets into a
+				// message, audio before the keyframe, as the #23 camera
+				// does. zoom_sub joining zoom's picture behind an RLN36
+				// got nothing for 15 hours while zoom streamed (#31); no
+				// capture says that recorder packs, but a joiner should
+				// not depend on it.
 				r.synced = true
 			default:
-				// A reader that joined partway through a picture
-				// waits for the next keyframe, so it never starts on a
-				// frame that refers to one it did not see.
 				continue
 			}
 			to = append(to, r)

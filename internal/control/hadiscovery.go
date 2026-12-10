@@ -80,16 +80,28 @@ func haKind(kind string) (haEntity, bool) {
 // haLearned.
 func haEntities(c config.Camera) []haEntity {
 	motion := haEntity{component: "binary_sensor", object: "motion", name: "Motion", deviceClass: "motion"}
+	objects := []haEntity{
+		{component: "binary_sensor", object: "person", name: "Person", deviceClass: "occupancy"},
+		{component: "binary_sensor", object: "vehicle", name: "Vehicle", deviceClass: "occupancy"},
+		{component: "binary_sensor", object: "animal", name: "Animal", deviceClass: "occupancy"},
+	}
 	var out []haEntity
 	switch {
 	case c.UID != "":
 		out = append(out, motion, haEntity{component: "sensor", object: "battery", name: "Battery",
 			deviceClass: "battery", unit: "%", diagnostic: true})
+		// Its motion is seen from its waking, and labelled from its clip
+		// once written (#37, cliplabel.go), so only when that is watched.
+		if c.WakesForMotion() && !c.AlwaysOn {
+			out = append(out, objects...)
+		}
+	case c.Battery:
+		// Behind a hub: its motion comes from motion_topic, and its
+		// alarms are not read, which would hold the hub's session for it.
+		out = append(out, motion)
 	case c.Channel == 0 && len(c.Streams) > 0:
-		out = append(out, motion,
-			haEntity{component: "binary_sensor", object: "person", name: "Person", deviceClass: "occupancy"},
-			haEntity{component: "binary_sensor", object: "vehicle", name: "Vehicle", deviceClass: "occupancy"},
-			haEntity{component: "binary_sensor", object: "animal", name: "Animal", deviceClass: "occupancy"})
+		out = append(out, motion)
+		out = append(out, objects...)
 	case c.MotionTopic != "":
 		out = append(out, motion)
 	}
@@ -112,7 +124,9 @@ var haLearned = map[string]haEntity{
 
 // haLearns reports whether a camera can learn entities: one with an alert
 // connection of its own, the only kind that reports these.
-func haLearns(c config.Camera) bool { return c.UID == "" && c.Channel == 0 && len(c.Streams) > 0 }
+func haLearns(c config.Camera) bool {
+	return !c.Sleeps() && c.Channel == 0 && len(c.Streams) > 0
+}
 
 // haNodeID makes a camera name safe as a discovery topic level and a
 // unique_id, which Home Assistant limits to letters, digits, "_" and "-".
@@ -143,7 +157,10 @@ func haDiscoveryMessages(prefix, version string, cams []config.Camera) []discove
 			out = append(out, haEntityMessage(prefix, version, c.Name, e))
 		}
 	}
-	return out
+	// reostream itself, with its update entity (haupdate.go). Here, with
+	// the cameras', so it is announced, re-announced when Home Assistant
+	// restarts, and retracted when discovery is turned off, all with them.
+	return append(out, haUpdateConfig(prefix, version))
 }
 
 // haInitialStates is OFF for every binary sensor haDiscoveryMessages
@@ -343,18 +360,19 @@ func (s *Server) startDiscovery(ctx context.Context, mq *mqtt.Client, ev config.
 	}, topics, func(topic string, payload []byte) {
 		if ck, ok := learnedTopic[topic]; ok {
 			if len(payload) > 0 && ctx.Err() == nil {
-				relay.learn(prefix, version, ck[0], ck[1])
+				s.relay.learn(prefix, version, ck[0], ck[1])
 			}
 			return
 		}
 		if strings.EqualFold(strings.TrimSpace(string(payload)), "online") {
-			relay.mu.Lock()
-			all := append(haDiscoveryMessages(prefix, version, cams), haLearnedMessages(prefix, version, cams, relay.learned)...)
-			relay.mu.Unlock()
+			s.relay.mu.Lock()
+			all := append(haDiscoveryMessages(prefix, version, cams), haLearnedMessages(prefix, version, cams, s.relay.learned)...)
+			s.relay.mu.Unlock()
 			go announce(ctx, mq, all, 30*time.Second)
 		}
 	})
 	go s.learnControls(ctx, mq, prefix, version, cams)
+	go publishUpdate(ctx, mq, prefix, version, ev.ChecksForUpdates())
 	var battery []config.Camera
 	for _, c := range cams {
 		if c.UID != "" && c.Address != "" {

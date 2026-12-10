@@ -159,7 +159,7 @@ func TestServeSettingsRendersTheCuratedFieldsSeededFromTheCamera(t *testing.T) {
 		t.Fatal("led get pair not found")
 	}
 
-	// Shaped exactly like testdata/livefixtures/osd2.xml and isp.xml, a real
+	// Shaped exactly like testdata/livefixtures/osd2.bcxml and isp.bcxml, a real
 	// RLC-810A's own replies, not the invented "Osd/osdChannel" shape this
 	// test used to fabricate. See groups()'s own comment on why that
 	// mattered: the earlier XPaths matched nothing this camera actually
@@ -274,6 +274,31 @@ func buildApplySettingFixtures(t *testing.T, pair baichuan.ConfigPair, before, a
 // wire rather than trusting that a 200 or a "confirmed" outcome implies it.
 func decodedSetConfigBody(t *testing.T, received []byte, id uint32, key []byte) string {
 	t.Helper()
+	found := findSetConfig(received, id, key)
+	if found == nil {
+		t.Fatalf("no two-section SetConfig message %d reached the camera", id)
+	}
+	return string(found)
+}
+
+// sentSetConfigBody is decodedSetConfigBody on what cam has received,
+// waiting for it: fakecam records on its own goroutine, so the reply can
+// reach the page before the request is in the recording, which a long
+// -race run showed for the floodlight and the siren.
+func sentSetConfigBody(t *testing.T, cam *fakecam.Camera, id uint32, key []byte) string {
+	t.Helper()
+	for end := time.Now().Add(2 * time.Second); ; {
+		if found := findSetConfig(cam.Received(), id, key); found != nil {
+			return string(found)
+		}
+		if time.Now().After(end) {
+			t.Fatalf("no two-section SetConfig message %d reached the camera", id)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func findSetConfig(received []byte, id uint32, key []byte) []byte {
 	var found []byte
 	off := 0
 	for off+20 <= len(received) {
@@ -293,10 +318,7 @@ func decodedSetConfigBody(t *testing.T, received []byte, id uint32, key []byte) 
 		}
 		off = end
 	}
-	if found == nil {
-		t.Fatalf("no two-section SetConfig message %d reached the camera", id)
-	}
-	return string(found)
+	return found
 }
 
 // TestServeApplySettingWritesThroughWriteBlockAndReachesTheCamera is the
@@ -345,7 +367,7 @@ func TestServeApplySettingWritesThroughWriteBlockAndReachesTheCamera(t *testing.
 	// claims. writeBlock sends the Set request on its own connection
 	// (calls == 2 above), so it is writeCam that received it.
 	key := baichuan.AESKey(testProbeNonce, "")
-	sent := decodedSetConfigBody(t, writeCam.Received(), pair.Set, key)
+	sent := sentSetConfigBody(t, writeCam, pair.Set, key)
 	if !strings.Contains(sent, "<name>lounge</name>") {
 		t.Fatalf("the document actually sent to the camera does not carry the edit: %s", sent)
 	}
@@ -412,43 +434,43 @@ func TestServeApplySettingRefusesWhenTheFieldDoesNotResolve(t *testing.T) {
 }
 
 // TestCuratedXPathsResolveAgainstRealLiveFixtures builds the fixes
-// directly against testdata/livefixtures: a real RLC-810A's own osd2.xml,
-// isp.xml and led.xml. An earlier version of groups() invented XPaths that
+// directly against testdata/livefixtures: a real RLC-810A's own osd2.bcxml,
+// isp.bcxml and led.bcxml. An earlier version of groups() invented XPaths that
 // matched none of these documents at all; this pins every
 // currently curated, non-warning field to a path present in the actual
 // capture, so a future invented path fails here rather than only showing
 // up as a blank box on a real camera.
 func TestCuratedXPathsResolveAgainstRealLiveFixtures(t *testing.T) {
 	docs := map[string][]byte{
-		"osd get": readTestdata(t, "testdata/livefixtures/osd2.xml"),
-		"isp get": readTestdata(t, "testdata/livefixtures/isp.xml"),
-		"led get": readTestdata(t, "testdata/livefixtures/led.xml"),
+		"osd get": readTestdata(t, "testdata/livefixtures/osd2.bcxml"),
+		"isp get": readTestdata(t, "testdata/livefixtures/isp.bcxml"),
+		"led get": readTestdata(t, "testdata/livefixtures/led.bcxml"),
 		// The alert blocks, read off a TrackMix PoE (2026-10-23), passwords
 		// blanked.
-		"ftp task get":   readTestdata(t, "testdata/livefixtures/trackmix-ftptask.xml"),
-		"ftp cfg get":    readTestdata(t, "testdata/livefixtures/trackmix-ftpcfg.xml"),
-		"email task get": readTestdata(t, "testdata/livefixtures/trackmix-emailtask.xml"),
-		"email cfg get":  readTestdata(t, "testdata/livefixtures/trackmix-emailcfg.xml"),
-		"push task get":  readTestdata(t, "testdata/livefixtures/trackmix-pushtask.xml"),
+		"ftp task get":   readTestdata(t, "testdata/livefixtures/trackmix-ftptask.bcxml"),
+		"ftp cfg get":    readTestdata(t, "testdata/livefixtures/trackmix-ftpcfg.bcxml"),
+		"email task get": readTestdata(t, "testdata/livefixtures/trackmix-emailtask.bcxml"),
+		"email cfg get":  readTestdata(t, "testdata/livefixtures/trackmix-emailcfg.bcxml"),
+		"push task get":  readTestdata(t, "testdata/livefixtures/trackmix-pushtask.bcxml"),
 		// The blocks the Reolink-app capture of 2026-10-26 added, read off
 		// the same TrackMix (person detection from the capture itself).
-		"push cfg get":              readTestdata(t, "testdata/livefixtures/trackmix-pushcfg.xml"),
-		"md get":                    readTestdata(t, "testdata/livefixtures/trackmix-md.xml"),
-		"rec task get":              readTestdata(t, "testdata/livefixtures/trackmix-rectask.xml"),
-		"rec cfg get":               readTestdata(t, "testdata/livefixtures/trackmix-reccfg.xml"),
-		"get enc":                   readTestdata(t, "testdata/livefixtures/trackmix-enc.xml"),
-		"audio cfg get":             readTestdata(t, "testdata/livefixtures/trackmix-audiocfg.xml"),
-		"get ai denoise cfg":        readTestdata(t, "testdata/livefixtures/trackmix-denoise.xml"),
-		"audio task get":            readTestdata(t, "testdata/livefixtures/trackmix-audiotask.xml"),
-		"floodlight task get":       readTestdata(t, "testdata/livefixtures/trackmix-floodlighttask.xml"),
-		"ai cfg get":                readTestdata(t, "testdata/livefixtures/trackmix-aicfg.xml"),
-		"ai detect cfg get#people":  readTestdata(t, "testdata/livefixtures/trackmix-aidetect-people.xml"),
-		"ai detect cfg get#vehicle": readTestdata(t, "testdata/livefixtures/trackmix-aidetect-people.xml"),
-		"ai detect cfg get#dog_cat": readTestdata(t, "testdata/livefixtures/trackmix-aidetect-people.xml"),
-		"get upnp":                  readTestdata(t, "testdata/livefixtures/trackmix-upnp.xml"),
-		"get ptop":                  readTestdata(t, "testdata/livefixtures/trackmix-ptop.xml"),
-		"get auto update":           readTestdata(t, "testdata/livefixtures/trackmix-autoupdate.xml"),
-		"get general":               readTestdata(t, "testdata/livefixtures/trackmix-general.xml"),
+		"push cfg get":              readTestdata(t, "testdata/livefixtures/trackmix-pushcfg.bcxml"),
+		"md get":                    readTestdata(t, "testdata/livefixtures/trackmix-md.bcxml"),
+		"rec task get":              readTestdata(t, "testdata/livefixtures/trackmix-rectask.bcxml"),
+		"rec cfg get":               readTestdata(t, "testdata/livefixtures/trackmix-reccfg.bcxml"),
+		"get enc":                   readTestdata(t, "testdata/livefixtures/trackmix-enc.bcxml"),
+		"audio cfg get":             readTestdata(t, "testdata/livefixtures/trackmix-audiocfg.bcxml"),
+		"get ai denoise cfg":        readTestdata(t, "testdata/livefixtures/trackmix-denoise.bcxml"),
+		"audio task get":            readTestdata(t, "testdata/livefixtures/trackmix-audiotask.bcxml"),
+		"floodlight task get":       readTestdata(t, "testdata/livefixtures/trackmix-floodlighttask.bcxml"),
+		"ai cfg get":                readTestdata(t, "testdata/livefixtures/trackmix-aicfg.bcxml"),
+		"ai detect cfg get#people":  readTestdata(t, "testdata/livefixtures/trackmix-aidetect-people.bcxml"),
+		"ai detect cfg get#vehicle": readTestdata(t, "testdata/livefixtures/trackmix-aidetect-people.bcxml"),
+		"ai detect cfg get#dog_cat": readTestdata(t, "testdata/livefixtures/trackmix-aidetect-people.bcxml"),
+		"get upnp":                  readTestdata(t, "testdata/livefixtures/trackmix-upnp.bcxml"),
+		"get ptop":                  readTestdata(t, "testdata/livefixtures/trackmix-ptop.bcxml"),
+		"get auto update":           readTestdata(t, "testdata/livefixtures/trackmix-autoupdate.bcxml"),
+		"get general":               readTestdata(t, "testdata/livefixtures/trackmix-general.bcxml"),
 	}
 	want := map[string]string{
 		"OsdChannelName/name":   "Rear Bay",
@@ -525,7 +547,7 @@ func readTestdata(t *testing.T, path string) []byte {
 // TestNoDefaultsOnlyBlockCanEverBeCuratedTogether pins the structural
 // safety property groups()'s own comment on Blocks relies on: a
 // defaults-only read such as "osd def get" (110, testdata/livefixtures/
-// osd3.xml, the FACTORY DEFAULTS for the exact same settings osd2.xml
+// osd3.bcxml, the FACTORY DEFAULTS for the exact same settings osd2.bcxml
 // carries live) never appears in ConfigPairs at all, because it has no
 // matching "osd def set". Had the curated OSD group ever fallen back onto
 // it, writing back through it would have renamed the camera to "Camera1"

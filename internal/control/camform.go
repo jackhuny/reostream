@@ -97,26 +97,54 @@ func applyCameraForm(cfg *config.Config, form url.Values) error {
 		}
 		cam.Channel = ch
 	}
+	existing, isEdit := cameraNamed(cfg, cam.Name)
+	// The battery row is on the form only for a camera behind a Home Hub
+	// or NVR (#43); without it an edit keeps what the file has.
+	if form.Get("battery_field") != "" {
+		cam.Battery = form.Get("battery") != ""
+		cam.WakeOnRTSP = form.Get("wake_on_rtsp") != ""
+	} else if isEdit {
+		cam.Battery = existing.Battery
+		cam.WakeOnRTSP = existing.WakeOnRTSP
+	}
+	// The form has no uid field, so an edit of a battery camera arrives
+	// with none: take it from the camera being edited.
+	if cam.UID == "" && isEdit {
+		cam.UID = existing.UID
+	}
+	// The power row is on the form for a battery camera and for one behind
+	// a Home Hub or NVR; without it an edit keeps what the file has. Until
+	// it was on the page, always_on could only be typed into the file, and
+	// a battery camera on a power adapter looked stuck on demand (#24737
+	// on Frigate's discussions).
+	if form.Get("always_on_field") != "" {
+		cam.AlwaysOn = form.Get("always_on") != ""
+	} else if isEdit {
+		cam.AlwaysOn = existing.AlwaysOn
+	}
+	if !cam.Sleeps() {
+		cam.WakeOnRTSP = false
+		cam.AlwaysOn = false
+	}
+
 	// The page has no RTSP field. With RTSP on, serve every stream the
 	// camera pulls; reading the missing field as "none" dropped the
-	// camera from RTSP on every edit.
+	// camera from RTSP on every edit. A battery camera serves only its
+	// presence stream, /<camera>, so main is all it lists, unless it is
+	// always on (#68).
 	if _, ok := form["rtsp"]; !ok && cfg.RTSP != nil {
 		cam.RTSP = append([]string(nil), cam.Streams...)
+		if cam.Sleeps() && !cam.AlwaysOn {
+			cam.RTSP = []string{"main"}
+		}
 	}
 
 	// A camera with no stream ticked saves without error and then pulls
 	// nothing -- the one mistake this form could make that looks like
 	// success. Refuse it with a message that says what to do.
-	// A battery camera (a UID) is the exception: with no streams reostream
-	// only reaches it on demand and never holds it awake.
-	// The form has no uid field, so an edit of a battery camera arrives
-	// with none: take it from the camera being edited before judging.
-	if cam.UID == "" {
-		if existing, ok := cameraNamed(cfg, cam.Name); ok {
-			cam.UID = existing.UID
-		}
-	}
-	if len(cam.Streams) == 0 && cam.UID == "" {
+	// A battery camera is the exception: with no streams reostream only
+	// reaches it on demand and never holds it awake.
+	if len(cam.Streams) == 0 && !cam.Sleeps() {
 		return fmt.Errorf("pick at least one stream to pull (main, sub or extern): a camera with none set up records nothing")
 	}
 
@@ -137,12 +165,12 @@ func applyCameraForm(cfg *config.Config, form url.Values) error {
 		// the form used to drop a battery camera's motion_topic.
 		cam.HoldPicture = existing.HoldPicture
 		cam.MotionTopic = existing.MotionTopic
-		cam.AlwaysOn = existing.AlwaysOn
+		cam.MotionWake = existing.MotionWake
 		cam.Rotate = existing.Rotate
 		cam.TalkGainDB = existing.TalkGainDB
-		if cam.UID == "" {
-			cam.UID = existing.UID
-		}
+		cam.RecordTalk = existing.RecordTalk
+		cam.OneConnection = existing.OneConnection
+		cam.HomeKitMain = existing.HomeKitMain
 		cfg.Cameras[i] = cam
 		// cfg.Validate: the daemon's own validation runs over the whole
 		// config, so a form submission is held to exactly the rules
@@ -153,6 +181,9 @@ func applyCameraForm(cfg *config.Config, form url.Values) error {
 	if cam.Password == passwordUnchanged {
 		cam.Password = ""
 	}
+	// Set by the setup page when the probe found a camera that allows one
+	// connection and its streams worked side by side on it (#44).
+	cam.OneConnection = form.Get("one_connection") == "1"
 	cfg.Cameras = append(cfg.Cameras, cam)
 	return cfg.Validate()
 }
@@ -198,6 +229,9 @@ type cameraListEntry struct {
 	// Streams is the toggles this camera gets: the ones it has, plus any
 	// already set so they can be turned off.
 	Streams []string
+	// HubCam is a camera reached through a Home Hub or NVR, without a UID,
+	// which gets the battery row: whether it sleeps (#43).
+	HubCam bool
 }
 
 type camerasPage struct {
@@ -231,6 +265,13 @@ func (s *Server) camerasPage(ctx context.Context) camerasPage {
 		go func(i int, cam config.Camera) {
 			defer wg.Done()
 			entries[i].Streams = s.availableStreams(ctx, cam)
+			// After availableStreams, whose read has already told the
+			// server whether this address is a recorder.
+			if cam.UID == "" {
+				if c, err := s.byName(cam.Name); err == nil {
+					entries[i].HubCam = s.behindRecorder(ctx, c)
+				}
+			}
 		}(i, cam)
 	}
 	wg.Wait()
@@ -324,6 +365,12 @@ func cameraBlockText(cam config.Camera) string {
 	if cam.UID != "" {
 		fmt.Fprintf(&b, "uid = %q\n", cam.UID)
 	}
+	if cam.Battery {
+		b.WriteString("battery = true\n")
+	}
+	if cam.WakeOnRTSP {
+		b.WriteString("wake_on_rtsp = true\n")
+	}
 	writeList("streams", cam.Streams)
 	writeList("rtsp", cam.RTSP)
 	if cam.HoldPicture {
@@ -335,11 +382,23 @@ func cameraBlockText(cam config.Camera) string {
 	if cam.AlwaysOn {
 		b.WriteString("always_on = true\n")
 	}
+	if cam.MotionWake != nil {
+		fmt.Fprintf(&b, "motion_wake = %t\n", *cam.MotionWake)
+	}
 	if cam.Rotate != nil {
 		fmt.Fprintf(&b, "rotate = %d\n", *cam.Rotate)
 	}
 	if cam.TalkGainDB != 0 {
 		fmt.Fprintf(&b, "talk_gain_db = %d\n", cam.TalkGainDB)
+	}
+	if cam.RecordTalk {
+		b.WriteString("record_talk = true\n")
+	}
+	if cam.OneConnection {
+		b.WriteString("one_connection = true\n")
+	}
+	if cam.HomeKitMain {
+		b.WriteString("homekit_main = true\n")
 	}
 	return b.String()
 }

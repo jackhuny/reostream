@@ -42,7 +42,9 @@ jobs:
         # internal/control alone is ~4 minutes under -race; the whole suite
         # needs a generous timeout or it is killed mid-run and reads as a
         # failure it is not.
-        run: go test ./... -race -timeout 20m
+        # Packages start test RTSP servers on the same UDP ports. Run
+        # packages sequentially so they cannot compete for those ports.
+        run: go test ./... -p 1 -race -timeout 20m
 
   image:
     needs: test

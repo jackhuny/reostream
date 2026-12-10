@@ -16,7 +16,7 @@ Reolink cameras --Baichuan--> reostream --RTSP--> go2rtc / Frigate / Blue Iris
 
 The `homelab/nvr-telephoto` branch adds independent main and sub feeds for compatible Reolink NVR telephoto channels. In the lens camera entry, set `nvr_telephoto = true`, the zero-based recorder `channel`, and `nvr_zoom_tls_sha256` to the verified SHA-256 fingerprint of the recorder certificate (64 hexadecimal digits). Enable `main` and `sub` in both `streams` and `rtsp`.
 
-The release workflow publishes versioned Linux amd64 and arm64 images to `ghcr.io/jackhuny/reostream`. For the telephoto release in this branch, pull `ghcr.io/jackhuny/reostream:0.2.9-homelab.1`.
+The release workflow publishes versioned Linux amd64 and arm64 images to `ghcr.io/jackhuny/reostream`. For the telephoto release in this branch, pull `ghcr.io/jackhuny/reostream:0.2.21-homelab.1`.
 
 ## Why
 
@@ -40,7 +40,7 @@ January 2025. reostream is a new implementation, not a fork.
 docker run -d --name reostream --restart unless-stopped \
   --network host \
   -v reostream-data:/data \
-  ghcr.io/jackhuny/reostream:0.2.9-homelab.1
+  ghcr.io/jackhuny/reostream:0.2.21-homelab.1
 
 docker logs reostream
 ```
@@ -71,7 +71,7 @@ go2rtc:
   streams:
     driveway:
       - rtsp://reostream:8561/driveway
-      - ffmpeg:driveway#audio=opus
+      - rtsp://reostream:8561/driveway_opus
     driveway_sub:
       - rtsp://reostream:8561/driveway_sub
 
@@ -87,7 +87,11 @@ cameras:
           roles: [record, audio]
 ```
 
-The `#audio=opus` line is optional; it gives browsers and apps audio in live view.
+The `_opus` line is optional; it gives browsers and apps audio in live view. It is the
+camera's sound as Opus, which WebRTC needs, made by reostream only while someone is watching,
+in place of the `ffmpeg:driveway#audio=opus` line go2rtc setups usually carry (an ffmpeg
+process per camera). It also keeps your own voice out of the live view while you talk
+through the camera, which the ffmpeg line cannot. An existing ffmpeg line keeps working.
 
 Name the go2rtc stream exactly like the Frigate camera (`driveway` above). Frigate's own
 page can pick another stream through `live.streams`, but the Advanced Camera Card in Home
@@ -142,10 +146,13 @@ Also on port 8560:
 - Two-way audio: on cameras with a speaker, Frigate's talk button works through it.
 - The camera's own detections (motion, person, vehicle, animal) go to MQTT and to Frigate
   as events, so a small box can lean on the camera instead of decoding everything.
+- Apple Home: the cameras show in the Home app as one HomeKit bridge, with live video,
+  pictures and motion sensors, no Homebridge needed.
 - Recordings from the camera's SD card, and a small FTP receiver that keeps a copy of each
   clip the camera uploads.
 - Battery cameras: found by their own UDP search, woken only while someone is watching,
-  battery level shown without waking them.
+  battery level shown without waking them. Ones paired to a Home Hub sleep too, with
+  `battery = true`.
 - Sessions are closed cleanly. A camera left with an open session refuses connections
   for minutes.
 - A web page on port 8562 for status, live view, config, logs and camera settings.
@@ -165,7 +172,7 @@ On my own cameras:
 | Argus PT Ultra (battery, Wi-Fi) | 1 | v3.0.0.5808_26041006 |
 
 reostream has been the only video path for this fleet's Frigate since September: 23
-streams, 69 Mbps, about 60% of one CPU core, 29-59 MB of memory. Numbers in
+streams, 82 Mbps, about 65% of one core of a 2012 Xeon (E5-1650), about 70 MB of memory. Numbers in
 `docs/measurements.md`.
 
 Reported working by users (thank you!):
@@ -173,36 +180,64 @@ Reported working by users (thank you!):
 | Model | What works | Reported in |
 |---|---|---|
 | RLC-833A (v3.1.0.3016) | video, two-way talk | GitHub #18 |
-| E1 Pro (v3.1.0.1414) | video, two-way talk | GitHub #18 |
-| E1 | video, privacy mode | GitHub #13 |
-| E1 Zoom 8 MP | video, two-way talk, pan/tilt | Reddit |
-| RLC-822A (6 cameras) | video | GitHub #1 |
-| Video Doorbell PoE (D340P, v3.0.0.6460) | video, audio, two-way talk | GitHub #1, Reddit |
+| E1 Pro (v3.1.0.1414, v3.0.0.183) | video, two-way talk, Frigate, behind an NVR | GitHub #18, #49, Discussion #11 |
+| E1 | video, Home Assistant, UniFi Protect, Scrypted | GitHub Discussion #63, Reddit |
+| E1 Zoom 8 MP (v3.2.0.6932) | video (4K H.265 main and sub), two-way talk, pan/tilt, Frigate | Reddit |
+| E1 Zoom (IPC_515SD6, v3.0.0.2356, 3 cameras) | video (main, sub, extern) | GitHub #1 |
+| RLC-822A (v3.1.0.1643, 6 cameras) | video | GitHub #1 |
+| Video Doorbell PoE (D340P, v3.0.0.6460) | video, audio, two-way talk | GitHub #1, #45, Reddit |
 | Video Doorbell (wired 2K) | video | Reddit |
 | Video Doorbell Wi-Fi (2nd gen, v3.0.0.7106) | video (main, sub, extern), motion, two-way talk (silent on v3.0.0.6460) | Reddit, GitHub #7, #36 |
+| Battery Video Doorbell (2nd gen, v3.0.0.7261) | video by UID, always_on, motion clips | GitHub #22, Discussion #11, Reddit |
 | CX820 | video | Reddit |
 | Duo Floodlight Wi-Fi v2 | video | Reddit |
+| Duo Floodlight (4608x1728) | video (main and sub), audio, two-way talk, Frigate | Reddit |
+| Duo Floodlight PoE (F750P) | video, person and vehicle events to Frigate | GitHub #26, Reddit |
 | Duo 4K Wi-Fi (3 cameras) | video | Reddit |
 | RLC-811A (v3.1.0.4695) | video, audio | Reddit |
-| Lumus Pro | video (Frigate: NVIDIA decoding works; on Intel, hardware decoding off for it) | GitHub #17, Reddit |
+| Lumus Pro (v3.2.0.4243) | video, audio, two-way talk (Frigate: NVIDIA decoding works; on Intel, hardware decoding off for it) | GitHub #17, Reddit |
+| Lumus (v3.1.0.5047) | video (main, sub, extern; behind an NVR), Frigate | GitHub #29, #62 |
 | RLC-410-5MP | video (Frigate) | Reddit |
 | RLC-420 | video (Frigate) | Reddit |
 | RLC-420-5MP | video (Frigate) | Reddit |
 | RLC-422 | video (Frigate) | Reddit |
+| RLC-510 | video (Frigate) | Reddit |
 | RLC-510A | video (Frigate) | Reddit |
-| RLC-520A | video (Frigate) | Reddit |
+| RLC-511 | video (ZoneMinder) | Reddit |
+| RLC-520 | video (ZoneMinder) | Reddit |
+| RLC-520A (v3.2.0.5180, v3.0.0.4348) | video (Frigate), behind an NVR | Reddit, GitHub Discussion #11 |
+| RLC-411A (6 cameras) | video (main and sub, behind an NVR, Frigate) | GitHub #49 |
 | Duo PoE | video (Frigate) | Reddit |
-| Duo 2 PoE | video (Frigate) | Reddit |
-| Duo Floodlight PoE | video (Frigate) | Reddit |
+| Duo 2 PoE (v3.0.0.5586) | video (main and sub, Frigate) | GitHub #25, #33, Reddit |
 | E1 Outdoor | video (Frigate) | Reddit |
+| E1 Outdoor SE PoE | video | Facebook |
 | FE-W | video (Frigate) | Reddit |
 | CX810 (v3.1.0.6126) | video, audio | Reddit |
-| RLC-522 (v3.0.0.757) | video | GitHub #35 |
+| RLC-522 (v3.0.0.757, 4 cameras) | video (main and sub, Frigate) | GitHub #35, #40 |
 | RLC-820A | video | Reddit |
-| RLC-510WA (Wi-Fi) | video | Reddit |
+| RLC-510WA (Wi-Fi, v3.0.0.4348) | video | Reddit, GitHub Discussion #11 |
 | RLC-823S2 (v3.1.0.5714) | video (Frigate) | GitHub #33 |
-| Elite Floodlight (Wi-Fi) | video (main and sub, Frigate) | Reddit |
+| RLC-823A | video, siren | GitHub #53, #56 |
+| Elite Floodlight (Wi-Fi, v3.2.0.6530) | video (main and sub, Frigate), UniFi Protect, Scrypted | Reddit, GitHub #45 |
+| Elite Pro Floodlight PoE | video (Frigate; the full 16 MP arrives sideways, see docs/setup.md) | GitHub #15, #45 |
 | Solar Floodlight Cam (battery, Wi-Fi; v3.0.0.6133) | video on demand, live motion from waking, Frigate | GitHub #36 |
+| Argus 4 Pro (battery, v3.0.0.6066) | video by UID, always_on, Frigate | GitHub Discussion #11 |
+| Argus MagiCam (battery) | video, snapshots (a camera bound to a Reolink cloud account has to be set up local only) | GitHub #28, Reddit |
+| Argus Solar (battery, v3.0.0.6390) | video | GitHub #28, #30 |
+| Duo 3 PoE (v3.2.0.5770) | video (main, sub, extern), audio | Reddit |
+| Duo 3V PoE | video | Facebook |
+| RLC-1224A (12 MP, 3 cameras) | video at full resolution (Frigate) | Reddit |
+| RLC-410W (v3.0.0.331) | video | GitHub Discussion #11 |
+| D400 | video (main only) | Reddit |
+| D800 (v3.1.0.2379, v3.0.0.82) | video (main; it allows one connection at a time) | GitHub #44, Discussion #11 |
+| P430 | two-way talk | Reddit |
+| TrackMix Wi-Fi (v3.0.0.5428) | video (main and zoom), Frigate, UniFi Protect, Scrypted | GitHub #2, #21, Reddit |
+| TrackFlex (behind an NVR) | video (main, sub, zoom, zoom sub) | GitHub #31 |
+| Omvi X16 PoE (v3.2.0.7318) | video (main, sub, zoom, zoom sub), audio on sub and zoom, person and animal sensors in Home Assistant, Frigate | GitHub #42 |
+| Omvi 2i PoE (v3.2.0.7034) | video (all four streams), audio, Frigate | GitHub #42 |
+| Omvi 3i PoE | video (wide lens), Frigate | Reddit |
+| Home Hub (v3.3.0.601) | its cameras' main and sub streams, by channel | GitHub #27 |
+| RLN8-410 NVR (v3.5.1.368, v3.6.5.562) | its cameras' main, sub and extern streams by channel, Frigate | GitHub #20, #49, Reddit |
 
 Your camera not here? Open an issue with the model, firmware and what worked,
 and it goes on the list.
@@ -236,10 +271,13 @@ and writing settings and what to watch out for.
 ## More
 
 - `docs/setup.md`: other ways to run it, the config file, the control page, RTSP, the frames feed,
-  recordings and saved clips, alerts, battery cameras
+  recordings and saved clips, alerts, Apple Home, battery cameras
 - `docs/control.md`: camera control with `reocam`
 - `docs/protocol.md`: what the Baichuan wire actually does
 - `docs/measurements.md`: how every number above was measured
+
+reostream is free and always will be. If it saved you some headaches, you can
+[buy me a coffee](https://buymeacoffee.com/volttech21).
 
 ## License
 

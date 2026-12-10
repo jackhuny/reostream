@@ -64,12 +64,12 @@ func (s *Server) learnControls(ctx context.Context, mq *mqtt.Client, prefix, ver
 				continue
 			}
 			for _, kind := range s.controlKinds(ctx, cam) {
-				if m, ok := relay.learn(prefix, version, cam.Name, kind); ok {
+				if m, ok := s.relay.learn(prefix, version, cam.Name, kind); ok {
 					if err := mq.Publish(m.Topic, m.Payload, 0, true); err != nil {
 						log.Printf("control: home assistant: %v", err)
 					}
 				}
-				if cam.UID != "" || stated[cam.Name+"/"+kind] {
+				if cam.Sleeps() || stated[cam.Name+"/"+kind] {
 					continue
 				}
 				if s.publishControlState(ctx, mq, prefix, cam, kind) {
@@ -158,6 +158,7 @@ func (s *Server) handleCommand(ctx context.Context, mq *mqtt.Client, prefix, cam
 			log.Printf("control: %s: floodlight command %q is not ON or OFF", camera, payload)
 			return
 		}
+		defer s.lights.forget(camera)
 		st, reported, err := s.setFloodlightBC(ctx, cam, payload == "ON")
 		if err != nil {
 			log.Printf("control: %s: floodlight %s: %v", camera, payload, err)
